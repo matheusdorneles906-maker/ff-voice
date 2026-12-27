@@ -1,0 +1,22 @@
+# FF VOICE PARTY — servidor de salas e voz (Render Blueprint)
+# No Render: New > Blueprint > conecte o repositório ff-voice-party-servidor.
+# IMPORTANTE: manter o nome do serviço "ff-voice-party" — o APK já vem com
+# esse endereço embutido e escondido, e conecta sozinho ao abrir.
+# Plano free dorme quando fica ocioso e acorda na primeira conexão
+# (pode levar até ~1 minuto; o app mostra "Conectando ao servidor...").
+services:
+  - type: web
+    name: ff-voice-party
+    runtime: node
+    plan: free
+    region: virginia
+    branch: main
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"

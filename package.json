@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"Servidor de salas, amigos, chat e sinalização WebRTC do FF VOICE PARTY","engines":{"node":">=18"},"main":"server.js","name":"ff-voice-party-servidor","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
