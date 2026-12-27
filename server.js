@@ -64,6 +64,7 @@ function roomView(room, forUserId) {
     isPublic: room.isPublic,
     limit: room.limit,
     adminId: room.adminId,
+    ownerId: room.adminId,
     createdAt: room.createdAt,
     members: [...room.members.values()].map(m => {
       const u = users.get(m.userId);
@@ -72,14 +73,18 @@ function roomView(room, forUserId) {
         name: u ? u.name : m.name,
         avatar: u ? u.avatar : null,
         friendCode: u ? u.friendCode : null,
-        isAdmin: m.userId === room.adminId,
+        isAdmin: m.userId === room.adminId || room.coAdmins.has(m.userId),
+        isOwner: m.userId === room.adminId,
+        isCoAdmin: room.coAdmins.has(m.userId),
         muted: !!m.muted,
         adminMuted: !!m.adminMuted,
         joinedAt: m.joinedAt,
       };
     }),
     chat: room.chat,
-    youAreAdmin: forUserId === room.adminId,
+    youAreAdmin: forUserId === room.adminId || room.coAdmins.has(forUserId),
+    youAreOwner: forUserId === room.adminId,
+    canInvite: forUserId === room.adminId || room.coAdmins.has(forUserId),
   };
 }
 function publicRoomsList() {
@@ -118,6 +123,7 @@ function leaveRoom(user, reason) {
   const room = rooms.get(code);
   if (!room) return;
   room.members.delete(user.userId);
+  room.coAdmins.delete(user.userId);
   for (const m of room.members.values()) {
     sendToUser(m.userId, { t: 'peer-left', userId: user.userId, reason: reason || 'left' });
   }
@@ -135,6 +141,7 @@ function leaveRoom(user, reason) {
     // Admin saiu: passa o cargo pro membro mais antigo.
     const next = [...room.members.values()].sort((a, b) => a.joinedAt - b.joinedAt)[0];
     room.adminId = next.userId;
+    room.coAdmins.delete(next.userId);
     sendToUser(next.userId, { t: 'you-are-admin', code });
   }
   broadcastRoom(room);
@@ -198,7 +205,7 @@ function handle(user, msg) {
         code, name, limit,
         isPublic: !!msg.isPublic,
         adminId: user.userId,
-        members: new Map(), banned: new Set(), chat: [],
+        members: new Map(), banned: new Set(), coAdmins: new Set(), chat: [],
         createdAt: now(), emptySince: null, emptyTimer: null,
       };
       rooms.set(code, room);
@@ -244,8 +251,11 @@ function handle(user, msg) {
       if (!room) return;
       const member = room.members.get(user.userId);
       if (!member) return;
-      member.muted = !!msg.muted || member.adminMuted;
-      broadcastRoom(room);
+      const muted = !!msg.muted || member.adminMuted;
+      if (member.muted !== muted) {
+        member.muted = muted;
+        broadcastRoom(room);
+      }
       return;
     }
 
@@ -322,6 +332,9 @@ function handle(user, msg) {
       const to = clean(msg.to, 64);
       const room = rooms.get(user.roomCode || '');
       if (!room) return err(ws, 'not-in-room', 'Entre numa sala antes de convidar.');
+      if (room.adminId !== user.userId && !room.coAdmins.has(user.userId)) {
+        return err(ws, 'invite-not-allowed', 'Só o dono e o admin podem convidar amigos pra esta sala.');
+      }
       const target = users.get(to);
       if (!target) return err(ws, 'friend-not-found', 'Amigo não encontrado.');
       if (room.members.has(to)) return err(ws, 'already-in-room', 'Ele já está na sala.');
@@ -366,15 +379,37 @@ function handle(user, msg) {
     case 'admin': {
       const room = rooms.get(user.roomCode || '');
       if (!room) return err(ws, 'not-in-room', 'Você não está numa sala.');
-      if (room.adminId !== user.userId) return err(ws, 'not-admin', 'Só o administrador da sala pode fazer isso.');
+      const isOwner = room.adminId === user.userId;
+      const isCoAdmin = room.coAdmins.has(user.userId);
+      if (!isOwner) {
+        // Admin (co-admin) só pode convidar amigos; expulsar, silenciar,
+        // bloquear, configurar, encerrar e promover são só do dono.
+        return err(ws, isCoAdmin ? 'not-owner' : 'not-admin',
+          isCoAdmin ? 'Admin só pode convidar amigos. Isso é só do dono da sala.'
+                    : 'Só o dono da sala pode fazer isso.');
+      }
       const action = clean(msg.action, 24);
       const targetId = clean(msg.targetId, 64);
       const target = users.get(targetId);
+
+      if (action === 'promote' || action === 'demote') {
+        if (targetId === room.adminId) return err(ws, 'invalid', 'O dono da sala já é o administrador principal.');
+        if (!room.members.has(targetId)) return err(ws, 'not-member', 'Participante não está na sala.');
+        const promoted = action === 'promote';
+        if (promoted) room.coAdmins.add(targetId); else room.coAdmins.delete(targetId);
+        const targetName = target ? target.name : 'Participante';
+        for (const m of room.members.values()) {
+          sendToUser(m.userId, { t: 'coadmin-changed', userId: targetId, name: targetName, promoted, code: room.code });
+        }
+        broadcastRoom(room);
+        return;
+      }
 
       if (action === 'kick' || action === 'ban') {
         if (targetId === user.userId) return err(ws, 'invalid', 'Você não pode se expulsar.');
         if (!room.members.has(targetId)) return err(ws, 'not-member', 'Participante não está na sala.');
         if (action === 'ban') room.banned.add(targetId);
+        room.coAdmins.delete(targetId);
         if (target) {
           sendToUser(targetId, {
             t: 'kicked', code: room.code, banned: action === 'ban',
