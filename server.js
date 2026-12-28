@@ -13,6 +13,9 @@ const MAX_ROOM_LIMIT = 8;
 const EMPTY_ROOM_GRACE_MS = 45_000; // tempo pra reconectar numa sala que esvaziou
 const MAX_CHAT_HISTORY = 50;
 const MAX_INVITE_HISTORY = 30;
+const MAX_GAME_DATA_BYTES = 32768;
+const GAME_RATE_LIMIT = 300; // mensagens game/game-to por usuário...
+const GAME_RATE_WINDOW_MS = 10_000; // ...nesta janela (desenho manda ~20/s)
 
 function makeCode(len) {
   let out = '';
@@ -78,6 +81,7 @@ function roomView(room, forUserId) {
         isCoAdmin: room.coAdmins.has(m.userId),
         muted: !!m.muted,
         adminMuted: !!m.adminMuted,
+        camera: !!m.camera,
         joinedAt: m.joinedAt,
       };
     }),
@@ -156,7 +160,7 @@ function joinRoom(user, room) {
   const existing = room.members.get(user.userId);
   if (!existing) {
     room.members.set(user.userId, {
-      userId: user.userId, name: user.name, muted: false, adminMuted: false, joinedAt: now(),
+      userId: user.userId, name: user.name, muted: false, adminMuted: false, camera: false, joinedAt: now(),
     });
   }
   user.roomCode = room.code;
@@ -175,6 +179,23 @@ function recordInvite(userId, invite) {
   const list = inviteHistory.get(userId) || [];
   list.unshift(invite);
   inviteHistory.set(userId, list.slice(0, MAX_INVITE_HISTORY));
+}
+
+// ---------- jogo sincronizado na sala (THS PARTY) ----------
+// Retransmissão pura: não grava histórico nem aparece no chat.
+function validGameData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if (typeof data.kind !== 'string' || data.kind.length < 1 || data.kind.length > 40) return false;
+  try { return Buffer.byteLength(JSON.stringify(data), 'utf8') <= MAX_GAME_DATA_BYTES; }
+  catch (_) { return false; }
+}
+function gameRateLimited(user) {
+  const t = now();
+  if (!Array.isArray(user.gameTimes)) user.gameTimes = [];
+  user.gameTimes = user.gameTimes.filter(x => t - x < GAME_RATE_WINDOW_MS);
+  if (user.gameTimes.length >= GAME_RATE_LIMIT) return true;
+  user.gameTimes.push(t);
+  return false;
 }
 
 // ---------- mensagens ----------
@@ -252,10 +273,41 @@ function handle(user, msg) {
       const member = room.members.get(user.userId);
       if (!member) return;
       const muted = !!msg.muted || member.adminMuted;
+      let changed = false;
       if (member.muted !== muted) {
         member.muted = muted;
-        broadcastRoom(room);
+        changed = true;
       }
+      // camera é opcional: cliente antigo (FF) não manda e não reseta.
+      if (typeof msg.camera === 'boolean' && !!member.camera !== msg.camera) {
+        member.camera = msg.camera;
+        changed = true;
+      }
+      if (changed) broadcastRoom(room);
+      return;
+    }
+
+    case 'game': {
+      const room = rooms.get(user.roomCode || '');
+      if (!room) return err(ws, 'not-in-room', 'Você não está numa sala.');
+      if (gameRateLimited(user)) return; // acima do limite: descarta em silêncio
+      if (!validGameData(msg.data)) return err(ws, 'invalid-game', 'Mensagem de jogo inválida.');
+      for (const m of room.members.values()) {
+        if (m.userId !== user.userId) {
+          sendToUser(m.userId, { t: 'game', from: user.userId, name: user.name, data: msg.data });
+        }
+      }
+      return;
+    }
+
+    case 'game-to': {
+      const room = rooms.get(user.roomCode || '');
+      if (!room) return err(ws, 'not-in-room', 'Você não está numa sala.');
+      const to = clean(msg.to, 64);
+      if (!room.members.has(to)) return err(ws, 'peer-not-in-room', 'Participante não está na sala.');
+      if (gameRateLimited(user)) return; // acima do limite: descarta em silêncio
+      if (!validGameData(msg.data)) return err(ws, 'invalid-game', 'Mensagem de jogo inválida.');
+      sendToUser(to, { t: 'game', from: user.userId, name: user.name, data: msg.data, direct: true });
       return;
     }
 
@@ -471,7 +523,8 @@ const server = http.createServer((req, res) => {
   if (url === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      ok: true, app: 'ff-voice-party',
+      ok: true, app: 'ff-voice-party', version: '1.1.0',
+      features: ['camera', 'room-games'],
       online: [...users.values()].filter(u => u.ws).length,
       rooms: rooms.size, ts: now(),
     }));
