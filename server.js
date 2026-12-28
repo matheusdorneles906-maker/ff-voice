@@ -2,10 +2,14 @@
 // Node + ws. Estado 100% em memória (zera ao reiniciar o servidor):
 // usuários conhecidos, salas, presença, convites. A voz em si é WebRTC
 // ponto a ponto entre os aparelhos; aqui só passa sinalização e texto.
+// Também hospeda a autoridade do THS LUDO (mensagens {t:'ludo'}): o servidor
+// valida turno/peça, gera o dado e joga por bots/desconectados/abandonados.
+// O relay 'game'/'game-to' (THS Party e Ludo antigo) segue intocado.
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
+const LudoEngine = require('./ludo-engine');
 
 const PORT = process.env.PORT || 8080;
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sem 0/O/1/I/L
@@ -16,6 +20,21 @@ const MAX_INVITE_HISTORY = 30;
 const MAX_GAME_DATA_BYTES = 32768;
 const GAME_RATE_LIMIT = 300; // mensagens game/game-to por usuário...
 const GAME_RATE_WINDOW_MS = 10_000; // ...nesta janela (desenho manda ~20/s)
+
+// THS LUDO autoritativo. Os tempos são ajustáveis por env (testes aceleram);
+// os padrões são os de produção.
+function envMs(name, def) {
+  const v = parseInt(process.env[name], 10);
+  return Number.isFinite(v) && v >= 0 ? v : def;
+}
+const LUDO_BOT_MS = process.env.LUDO_BOT_MS == null ? null : envMs('LUDO_BOT_MS', 900);
+const LUDO_BOT_ROLL_MS = LUDO_BOT_MS == null ? 900 : LUDO_BOT_MS;
+const LUDO_BOT_MOVE_MS = LUDO_BOT_MS == null ? 700 : LUDO_BOT_MS;
+const LUDO_IDLE_MS = envMs('LUDO_IDLE_MS', 60_000); // humano ocioso: servidor joga por ele
+const LUDO_DISCONNECT_GRACE_MS = envMs('LUDO_DISCONNECT_GRACE_MS', 8_000);
+const LUDO_RATE_LIMIT = 30; // ações ludo por usuário...
+const LUDO_RATE_WINDOW_MS = 10_000; // ...nesta janela
+const LUDO_COLORS = ['red', 'blue', 'yellow', 'green'];
 
 function makeCode(len) {
   let out = '';
@@ -136,6 +155,7 @@ function leaveRoom(user, reason) {
     room.emptySince = now();
     room.emptyTimer = setTimeout(() => {
       if (rooms.get(code) === room && room.members.size === 0) {
+        ludoDestroy(room);
         rooms.delete(code);
         broadcastPublicRooms();
       }
@@ -151,6 +171,7 @@ function leaveRoom(user, reason) {
   broadcastRoom(room);
   broadcastPublicRooms();
   notifyFriendsPresence(user);
+  ludoOnLeave(room, user.userId);
 }
 
 function joinRoom(user, room) {
@@ -173,6 +194,7 @@ function joinRoom(user, room) {
   broadcastRoom(room);
   broadcastPublicRooms();
   notifyFriendsPresence(user);
+  ludoOnJoin(room, user);
 }
 
 function recordInvite(userId, invite) {
@@ -196,6 +218,252 @@ function gameRateLimited(user) {
   if (user.gameTimes.length >= GAME_RATE_LIMIT) return true;
   user.gameTimes.push(t);
   return false;
+}
+
+// ---------- THS LUDO autoritativo ----------
+// Protocolo (cliente v1.4.0):
+//   cliente -> {t:'ludo', action:'start', players:[{userId|null,name,charId,
+//               color,type:'online'|'bot',team}], teamMode}
+//              {t:'ludo', action:'roll'} | {t:'ludo', action:'move', piece}
+//              {t:'ludo', action:'sync'} | {t:'ludo', action:'abandon'}
+//   servidor -> {t:'ludo', kind:'state', state, event, seq}  (sala toda)
+//               {t:'ludo', kind:'rejected', action, reason} (só o remetente)
+// room.ludo = {state, seq, timer, timerKey, discSince:{userId:ts}}; o seq é
+// crescente e não reinicia entre partidas da mesma sala (cliente descarta
+// estado velho comparando seq).
+function ludoRateLimited(user) {
+  const t = now();
+  if (!Array.isArray(user.ludoTimes)) user.ludoTimes = [];
+  user.ludoTimes = user.ludoTimes.filter(x => t - x < LUDO_RATE_WINDOW_MS);
+  if (user.ludoTimes.length >= LUDO_RATE_LIMIT) return true;
+  user.ludoTimes.push(t);
+  return false;
+}
+function ludoReject(user, action, reason) {
+  send(user.ws, { t: 'ludo', kind: 'rejected', action: action || null, reason });
+}
+function ludoBroadcast(room, event) {
+  const L = room.ludo;
+  if (!L) return;
+  L.seq += 1;
+  room.ludoSeq = L.seq;
+  const msg = { t: 'ludo', kind: 'state', state: L.state, event: event || null, seq: L.seq };
+  for (const m of room.members.values()) sendToUser(m.userId, msg);
+}
+function ludoSendState(user, room) {
+  const L = room.ludo;
+  if (!L) return;
+  send(user.ws, { t: 'ludo', kind: 'state', state: L.state, event: null, seq: L.seq });
+}
+function ludoClearTimers(room) {
+  const L = room.ludo;
+  if (L && L.timer) { clearTimeout(L.timer); L.timer = null; L.timerKey = null; }
+}
+function ludoDestroy(room) {
+  ludoClearTimers(room);
+  room.ludo = null;
+}
+// Quem o servidor controla agora: bot, abandonado ou desconectado além da graça.
+function ludoServerControls(room, p) {
+  if (!p) return false;
+  if (p.type === 'bot' || p.abandoned) return true;
+  if (p.disconnected) {
+    const since = room.ludo.discSince[p.userId];
+    return since == null || now() - since >= LUDO_DISCONNECT_GRACE_MS;
+  }
+  return false;
+}
+// Agenda a próxima jogada automática (bot/desconectado/abandonado) ou o
+// timeout de ociosidade do humano da vez. A chave identifica o ponto de
+// decisão: broadcasts que não mudam turno/fase (sync, outro jogador caiu)
+// não reiniciam o relógio de quem está decidindo.
+function ludoSchedule(room) {
+  const L = room.ludo;
+  if (!L || L.state.phase === 'over') { ludoClearTimers(room); return; }
+  const st = L.state;
+  const p = st.players[st.turn];
+  const controlled = ludoServerControls(room, p);
+  const waitingGrace = !controlled && !!p.disconnected;
+  const key = [st.turn, st.phase, st.dice, st.moveCount, controlled ? 'srv' : waitingGrace ? 'grace' : 'human'].join('|');
+  if (L.timer && L.timerKey === key) return;
+  ludoClearTimers(room);
+  let delay, mode;
+  if (controlled) {
+    delay = st.phase === 'roll' ? LUDO_BOT_ROLL_MS : LUDO_BOT_MOVE_MS;
+    mode = 'bot';
+  } else if (waitingGrace) {
+    const since = L.discSince[p.userId] || now();
+    delay = Math.max(0, LUDO_DISCONNECT_GRACE_MS - (now() - since));
+    mode = 'bot'; // ao expirar a graça, o servidor assume
+  } else {
+    delay = LUDO_IDLE_MS;
+    mode = 'idle';
+  }
+  L.timerKey = key;
+  L.timer = setTimeout(() => {
+    L.timer = null; L.timerKey = null;
+    ludoAutoPlay(room, L, mode);
+  }, delay);
+  if (L.timer.unref) L.timer.unref();
+}
+function ludoAutoPlay(room, L, mode) {
+  if (rooms.get(room.code) !== room || room.ludo !== L) return; // sala/partida trocou
+  const st = L.state;
+  if (st.phase === 'over') return;
+  const p = st.players[st.turn];
+  if (mode !== 'idle' && !ludoServerControls(room, p)) {
+    ludoSchedule(room); // voltou antes da graça acabar: devolve o controle
+    return;
+  }
+  let ev;
+  if (st.phase === 'roll') {
+    ev = LudoEngine.roll(st);
+  } else {
+    const piece = LudoEngine.botChoose(st);
+    if (piece < 0) { ludoSchedule(room); return; }
+    ev = LudoEngine.applyMove(st, piece);
+  }
+  if (!ev || ev.type === 'invalid') { ludoSchedule(room); return; }
+  if (mode === 'idle') ev.timeout = true;
+  ludoBroadcast(room, ev);
+  ludoSchedule(room);
+}
+// Jogador da partida saiu/caiu: marca desconectado sem apagar a partida.
+function ludoOnLeave(room, userId) {
+  const L = room.ludo;
+  if (!L) return;
+  const p = L.state.players.find(x => x.userId === userId);
+  if (!p || p.disconnected) { ludoSchedule(room); return; }
+  p.disconnected = true;
+  L.discSince[userId] = now();
+  ludoBroadcast(room, null);
+  ludoSchedule(room);
+}
+// Alguém entrou na sala com partida rolando: se é jogador que tinha caído,
+// volta a controlar as próprias peças; em todo caso recebe o estado atual.
+function ludoOnJoin(room, user) {
+  const L = room.ludo;
+  if (!L) return;
+  const p = L.state.players.find(x => x.userId === user.userId);
+  if (p && p.disconnected && !p.abandoned) {
+    p.disconnected = false;
+    delete L.discSince[user.userId];
+    ludoBroadcast(room, null); // inclui quem voltou
+  } else {
+    if (p && p.disconnected) { // abandonado que voltou: conectado, mas segue bot
+      p.disconnected = false;
+      delete L.discSince[user.userId];
+      ludoBroadcast(room, null);
+    } else {
+      ludoSendState(user, room);
+    }
+  }
+  ludoSchedule(room);
+}
+function ludoStart(user, room, msg) {
+  if (room.adminId !== user.userId) return ludoReject(user, 'start', 'not-owner');
+  const players = msg.players;
+  const teamMode = !!msg.teamMode;
+  if (!Array.isArray(players) || players.length < 2 || players.length > 4) {
+    return ludoReject(user, 'start', 'invalid-players');
+  }
+  if (teamMode && players.length !== 4) return ludoReject(user, 'start', 'team-mode-needs-4');
+  const colors = new Set();
+  const onlineIds = new Set();
+  const cleanPlayers = [];
+  for (const raw of players) {
+    if (!raw || typeof raw !== 'object') return ludoReject(user, 'start', 'invalid-players');
+    const color = clean(raw.color, 12);
+    if (!LUDO_COLORS.includes(color)) return ludoReject(user, 'start', 'invalid-color');
+    if (colors.has(color)) return ludoReject(user, 'start', 'duplicate-color');
+    colors.add(color);
+    const charId = parseInt(raw.charId, 10);
+    if (!Number.isInteger(charId) || charId < 1 || charId > 32) {
+      return ludoReject(user, 'start', 'invalid-char');
+    }
+    const type = raw.type === 'bot' ? 'bot' : raw.type === 'online' ? 'online' : null;
+    if (!type) return ludoReject(user, 'start', 'invalid-type');
+    let userId = null;
+    if (type === 'online') {
+      userId = clean(raw.userId, 64);
+      if (!userId || !room.members.has(userId)) {
+        return ludoReject(user, 'start', 'player-not-in-room');
+      }
+      if (onlineIds.has(userId)) return ludoReject(user, 'start', 'duplicate-player');
+      onlineIds.add(userId);
+    }
+    cleanPlayers.push({
+      userId,
+      name: clean(raw.name, 24) || (type === 'bot' ? 'Computador' : 'Jogador'),
+      charId, color, type,
+      team: teamMode ? raw.team : null,
+    });
+  }
+  if (teamMode) {
+    // Duas equipes de dois (team pode ser 0/1 ou nome; o motor só compara).
+    const counts = new Map();
+    for (const p of cleanPlayers) {
+      if (p.team === undefined || p.team === null || (typeof p.team !== 'number' && typeof p.team !== 'string')) {
+        return ludoReject(user, 'start', 'invalid-team');
+      }
+      counts.set(String(p.team), (counts.get(String(p.team)) || 0) + 1);
+    }
+    if (counts.size !== 2 || [...counts.values()].some(c => c !== 2)) {
+      return ludoReject(user, 'start', 'invalid-team');
+    }
+  }
+  ludoClearTimers(room);
+  const state = LudoEngine.createGame(cleanPlayers);
+  state.teamMode = teamMode;
+  for (const p of state.players) { p.abandoned = false; p.disconnected = false; }
+  room.ludo = { state, seq: room.ludoSeq || 0, timer: null, timerKey: null, discSince: {} };
+  ludoBroadcast(room, null);
+  ludoSchedule(room);
+}
+function handleLudo(user, msg) {
+  const action = clean(msg.action, 24);
+  if (ludoRateLimited(user)) return ludoReject(user, action, 'rate-limited');
+  const room = rooms.get(user.roomCode || '');
+  if (!room) return ludoReject(user, action, 'not-in-room');
+  if (action === 'start') return ludoStart(user, room, msg);
+  const L = room.ludo;
+  if (!L) return ludoReject(user, action, 'no-game');
+  const st = L.state;
+  if (action === 'sync') return ludoSendState(user, room);
+  if (action === 'abandon') {
+    const p = st.players.find(x => x.userId === user.userId);
+    if (!p) return ludoReject(user, action, 'not-a-player');
+    p.abandoned = true;
+    p.disconnected = true;
+    L.discSince[user.userId] = now();
+    ludoBroadcast(room, null);
+    ludoSchedule(room);
+    return;
+  }
+  if (action === 'roll' || action === 'move') {
+    if (st.phase === 'over') return ludoReject(user, action, 'game-over');
+    const p = st.players[st.turn];
+    if (!p || p.userId !== user.userId) return ludoReject(user, action, 'not-your-turn');
+    if (p.abandoned) return ludoReject(user, action, 'abandoned');
+    let ev;
+    if (action === 'roll') {
+      if (st.phase !== 'roll') return ludoReject(user, action, 'wrong-phase');
+      ev = LudoEngine.roll(st); // dado gerado no servidor
+    } else {
+      if (st.phase !== 'move') return ludoReject(user, action, 'wrong-phase');
+      const piece = msg.piece;
+      if (!Number.isInteger(piece) || piece < 0 || piece > 3 ||
+          !LudoEngine.legalMoves(st, st.dice).includes(piece)) {
+        return ludoReject(user, action, 'illegal-move');
+      }
+      ev = LudoEngine.applyMove(st, piece);
+    }
+    if (!ev || ev.type === 'invalid') return ludoReject(user, action, 'illegal-move');
+    ludoBroadcast(room, ev);
+    ludoSchedule(room);
+    return;
+  }
+  return ludoReject(user, action, 'unknown-action');
 }
 
 // ---------- mensagens ----------
@@ -228,6 +496,7 @@ function handle(user, msg) {
         adminId: user.userId,
         members: new Map(), banned: new Set(), coAdmins: new Set(), chat: [],
         createdAt: now(), emptySince: null, emptyTimer: null,
+        ludo: null, ludoSeq: 0,
       };
       rooms.set(code, room);
       joinRoom(user, room);
@@ -310,6 +579,10 @@ function handle(user, msg) {
       sendToUser(to, { t: 'game', from: user.userId, name: user.name, data: msg.data, direct: true });
       return;
     }
+
+    case 'ludo':
+      handleLudo(user, msg);
+      return;
 
     case 'signal': {
       // Sinalização WebRTC: só dentro da mesma sala.
@@ -500,6 +773,7 @@ function handle(user, msg) {
       }
       if (action === 'close-room') {
         const members = [...room.members.values()];
+        ludoDestroy(room);
         rooms.delete(room.code);
         for (const m of members) {
           const u = users.get(m.userId);
@@ -523,8 +797,8 @@ const server = http.createServer((req, res) => {
   if (url === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      ok: true, app: 'ff-voice-party', version: '1.1.0',
-      features: ['camera', 'room-games'],
+      ok: true, app: 'ff-voice-party', version: '1.2.0',
+      features: ['camera', 'room-games', 'ludo-authority'],
       online: [...users.values()].filter(u => u.ws).length,
       rooms: rooms.size, ts: now(),
     }));

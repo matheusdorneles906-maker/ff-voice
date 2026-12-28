@@ -3,6 +3,11 @@
 Servidor Node + WebSocket (`ws`) do aplicativo FF VOICE PARTY:
 presença, salas com código, salas públicas, amigos, convites, chat de texto
 e sinalização WebRTC (a voz vai ponto a ponto entre os aparelhos).
+Também atende o THS PARTY (câmera + relay de jogos `game`/`game-to`) e é a
+autoridade do THS LUDO (v1.2.0, mensagens `{t:'ludo'}`: o servidor valida
+turno/peça, gera o dado com `ludo-engine.js` e joga por bots, abandonados e
+desconectados; tempos ajustáveis por `LUDO_BOT_MS`, `LUDO_IDLE_MS` e
+`LUDO_DISCONNECT_GRACE_MS`).
 
 ## Rodar local
 
