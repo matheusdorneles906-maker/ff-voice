@@ -6,6 +6,10 @@
 // valida turno/peça, gera o dado e joga por bots/desconectados/abandonados.
 // O relay 'game'/'game-to' (THS Party e Ludo antigo) segue intocado.
 //
+// v1.5.0 (THEUS PARTY, retrocompatível): lista pública só com membro
+// visível E conectado, sala vazia some da lista na hora e é apagada após
+// graça curta de reconexão (20s), sala com descrição/ícone, "digitando"
+// de verdade no chat, seguir/curtir perfil persistentes no Postgres e bio.
 // v1.3.0 (THS WATCH PARTY, retrocompatível — FF Voice Party, THS Party e
 // THS LUDO seguem iguais): conta com e-mail/@ único/senha/recuperação,
 // pedidos de amizade com aceitar/recusar, selo verificado, CRIADOR com
@@ -22,7 +26,7 @@ const { WebSocketServer } = require('ws');
 const LudoEngine = require('./ludo-engine');
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = '1.4.0';
+const SERVER_VERSION = '1.5.0';
 // Reivindicação do CRIADOR: só o app Admin (que só o criador tem) carrega o
 // segredo; aqui fica só o SHA-256 dele. A senha do criador ele cria dentro
 // do Admin e nunca passa pelo chat nem fica em código.
@@ -38,7 +42,12 @@ const CREATOR_CLAIM_HASH = process.env.CREATOR_CLAIM_HASH ||
   '949050a9ea415dd5166353dc2ebed09b3d4d2a273ab6e382d971534150d44d13';
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sem 0/O/1/I/L
 const MAX_ROOM_LIMIT = 8;
-const EMPTY_ROOM_GRACE_MS = 45_000; // tempo pra reconectar numa sala que esvaziou
+// Tempo pra reconectar numa sala que esvaziou. Curto de propósito: a sala
+// vazia já sai da lista pública na hora; a graça é só pra quem caiu voltar
+// pelo código. Env só pra teste local acelerar (produção usa o padrão).
+const EMPTY_ROOM_GRACE_MS = envMs('EMPTY_ROOM_GRACE_MS', 20_000);
+const ROOM_ICONS = ['cinema', 'jogo', 'musica', 'coroa', 'futebol'];
+const TYPING_RATE_MS = 800; // no máx. 1 repasse de "digitando" por usuário nesta janela
 const MAX_CHAT_HISTORY = 50;
 const MAX_INVITE_HISTORY = 30;
 const MAX_GAME_DATA_BYTES = 32768;
@@ -101,6 +110,13 @@ async function initDb() {
     is_creator boolean NOT NULL DEFAULT false, emoji text, color text,
     friend_code text UNIQUE NOT NULL, created_at bigint NOT NULL)`);
   await dbQuery(`ALTER TABLE watch_accounts ADD COLUMN IF NOT EXISTS google_sub text`);
+  await dbQuery(`ALTER TABLE watch_accounts ADD COLUMN IF NOT EXISTS bio text`);
+  // Seguir/curtir perfil (v1.5.0): chave de identidade é 'acc:<accountId>'
+  // pra quem tem conta e 'usr:<userId>' pra convidado — sem colidir.
+  await dbQuery(`CREATE TABLE IF NOT EXISTS watch_follows (
+    follower text NOT NULL, target text NOT NULL, PRIMARY KEY (follower, target))`);
+  await dbQuery(`CREATE TABLE IF NOT EXISTS watch_profile_likes (
+    liker text NOT NULL, target text NOT NULL, PRIMARY KEY (liker, target))`);
   await dbQuery(`CREATE UNIQUE INDEX IF NOT EXISTS watch_accounts_google_sub_idx
     ON watch_accounts(google_sub) WHERE google_sub IS NOT NULL`);
   await dbQuery(`CREATE TABLE IF NOT EXISTS watch_sessions (
@@ -196,7 +212,7 @@ function publicUser(u) {
   return {
     userId: u.userId, name: u.name, friendCode: u.friendCode, avatar: u.avatar || null,
     handle: u.handle || null, verified: isVerifiedUser(u), isCreator: isCreatorUser(u),
-    account: !!u.accountId,
+    account: !!u.accountId, bio: u.bio || '',
   };
 }
 function presenceOf(u) {
@@ -211,6 +227,8 @@ function roomView(room, forUserId) {
   return {
     code: room.code,
     name: room.name,
+    description: room.description || '',
+    icon: ROOM_ICONS.includes(room.icon) ? room.icon : 'cinema',
     isPublic: room.isPublic,
     limit: room.limit,
     adminId: room.adminId,
@@ -245,14 +263,23 @@ function roomView(room, forUserId) {
     canInvite: forUserId === room.adminId || room.coAdmins.has(forUserId),
   };
 }
+// Conectado de verdade: socket aberto agora. Membro com ws morto (celular
+// sem rede, ainda esperando o heartbeat) não conta nem aparece no cartão.
+function isConnected(userId) {
+  const u = users.get(userId);
+  return !!(u && u.ws && u.ws.readyState === 1);
+}
 function visibleCount(room) {
-  return [...room.members.values()].filter(m => !m.invisible).length;
+  return [...room.members.values()]
+    .filter(m => !m.invisible && isConnected(m.userId)).length;
 }
 function publicRoomsList(forUserId) {
   return [...rooms.values()]
     .filter(r => r.isPublic && visibleCount(r) > 0)
     .map(r => ({
       code: r.code, name: r.name, limit: r.limit,
+      description: r.description || '',
+      icon: ROOM_ICONS.includes(r.icon) ? r.icon : 'cinema',
       count: visibleCount(r),
       adminName: (users.get(r.adminId) || {}).name || '—',
       watching: r.watch || null,
@@ -261,7 +288,7 @@ function publicRoomsList(forUserId) {
       // Sem userId/friendCode aqui: só o que o cartão mostra.
       thumbnail: (r.watch && r.watch.thumb) || null,
       members: [...r.members.values()]
-        .filter(m => !m.invisible)
+        .filter(m => !m.invisible && isConnected(m.userId))
         // Ocultar presença: quem ligou não aparece no cartão pra não-amigos
         // (a contagem continua real; amigos e a própria pessoa veem).
         .filter(m => {
@@ -685,7 +712,7 @@ function accountYou(row) {
     userId: row.id, name: row.name, handle: row.handle, email: row.email,
     emoji: row.emoji || '🍿', color: row.color || '#ff2e78',
     friendCode: row.friend_code, verified: !!row.verified, isCreator: !!row.is_creator,
-    google: !!row.google_sub,
+    google: !!row.google_sub, bio: row.bio || '',
   };
 }
 async function createSession(accountId) {
@@ -876,6 +903,11 @@ async function handleAccount(user, ws, msg) {
       }
       await dbQuery('DELETE FROM watch_sessions WHERE account_id=$1', [row.id]);
       await dbQuery('DELETE FROM watch_friendships WHERE a=$1 OR b=$1', [row.id]);
+      // Seguir/curtir da conta somem junto (como seguidor/curtidor e alvo).
+      await dbQuery('DELETE FROM watch_follows WHERE follower IN ($1,$2) OR target IN ($1,$2)',
+        ['acc:' + row.id, 'usr:' + row.id]);
+      await dbQuery('DELETE FROM watch_profile_likes WHERE liker IN ($1,$2) OR target IN ($1,$2)',
+        ['acc:' + row.id, 'usr:' + row.id]);
       await dbQuery('DELETE FROM watch_accounts WHERE id=$1', [row.id]);
       verifiedUsers.delete(row.id);
       const fset = friendships.get(row.id);
@@ -883,7 +915,7 @@ async function handleAccount(user, ws, msg) {
       if (row.friend_code) codeIndex.delete(row.friend_code);
       const u = users.get(row.id);
       if (u) {
-        u.accountId = null; u.handle = null; u.verified = false; u.isCreatorAccount = false;
+        u.accountId = null; u.handle = null; u.verified = false; u.isCreatorAccount = false; u.bio = '';
         if (!u.ws) users.delete(row.id);
       }
       return send(ws, { t: 'account', action, ok: true, deleted: true });
@@ -917,12 +949,89 @@ async function loadAccountFriends(accountId) {
           avatar: JSON.stringify({ e: row.emoji || '🍿', c: row.color || '#ff2e78' }),
           ws: null, roomCode: null, lastSeen: 0, accountId: row.id,
           handle: row.handle, verified: !!row.verified, isCreatorAccount: !!row.is_creator,
+          bio: row.bio || '',
         });
         codeIndex.set(row.friend_code, row.id);
       }
       makeFriends(accountId, row.id);
     }
   } catch (e) { console.error('loadAccountFriends', e.message); }
+}
+
+// ---------- perfil: seguir/curtir reais (v1.5.0) ----------
+// Protocolo:
+//   cliente -> {t:'profile', action:'stats'|'follow'|'unfollow'|'like'|'unlike',
+//               targetUserId?}   (sem targetUserId = o próprio perfil)
+//   servidor -> {t:'profile', action, ok:true, targetUserId,
+//                stats:{followers,following,likes,isFollowing,liked}}
+//               {t:'profile', action, ok:false, code, message} (erro honesto)
+// Contagens sempre do Postgres; sem banco, ok:false — nada inventado.
+function identityKeyOf(user) {
+  return user.accountId ? 'acc:' + user.accountId : 'usr:' + user.userId;
+}
+async function resolveProfileTarget(user, rawTarget) {
+  const targetId = clean(rawTarget, 64);
+  if (!targetId) return { key: identityKeyOf(user), userId: user.userId };
+  const known = users.get(targetId);
+  if (known) return { key: identityKeyOf(known), userId: known.userId };
+  // accountId de conta que não está online agora: confirma no banco.
+  if (targetId.startsWith('acc_') && accountsEnabled()) {
+    const r = await dbQuery('SELECT id FROM watch_accounts WHERE id=$1', [targetId]);
+    if (r.rows.length) return { key: 'acc:' + targetId, userId: targetId };
+  }
+  return null;
+}
+async function profileStats(meKey, targetKey) {
+  const count = async (sql, params) => {
+    const r = await dbQuery(sql, params);
+    return parseInt(r.rows[0] && r.rows[0].c, 10) || 0;
+  };
+  const [followers, following, likes, isFollowing, liked] = await Promise.all([
+    count('SELECT COUNT(*) AS c FROM watch_follows WHERE target=$1', [targetKey]),
+    count('SELECT COUNT(*) AS c FROM watch_follows WHERE follower=$1', [targetKey]),
+    count('SELECT COUNT(*) AS c FROM watch_profile_likes WHERE target=$1', [targetKey]),
+    count('SELECT COUNT(*) AS c FROM watch_follows WHERE follower=$1 AND target=$2', [meKey, targetKey]),
+    count('SELECT COUNT(*) AS c FROM watch_profile_likes WHERE liker=$1 AND target=$2', [meKey, targetKey]),
+  ]);
+  return { followers, following, likes, isFollowing: isFollowing > 0, liked: liked > 0 };
+}
+async function handleProfile(user, msg) {
+  const action = clean(msg.action, 16);
+  const fail = (code, message) => send(user.ws, { t: 'profile', action, ok: false, code, message });
+  if (!['stats', 'follow', 'unfollow', 'like', 'unlike'].includes(action)) {
+    return fail('unknown-action', 'Ação de perfil desconhecida.');
+  }
+  if (!accountsEnabled()) {
+    return fail('no-database',
+      'Seguir e curtir ainda não foram ligados (sem banco permanente). Nada foi salvo.');
+  }
+  try {
+    const target = await resolveProfileTarget(user, msg.targetUserId);
+    if (!target) return fail('target-not-found', 'Pessoa não encontrada.');
+    const meKey = identityKeyOf(user);
+    if (action !== 'stats' && target.key === meKey) {
+      return fail('self-profile',
+        action.startsWith('like') || action === 'unlike'
+          ? 'Você não pode curtir o próprio perfil.'
+          : 'Você não pode seguir a si mesmo.');
+    }
+    if (action === 'follow') {
+      await dbQuery('INSERT INTO watch_follows(follower,target) VALUES($1,$2) ON CONFLICT DO NOTHING',
+        [meKey, target.key]);
+    } else if (action === 'unfollow') {
+      await dbQuery('DELETE FROM watch_follows WHERE follower=$1 AND target=$2', [meKey, target.key]);
+    } else if (action === 'like') {
+      await dbQuery('INSERT INTO watch_profile_likes(liker,target) VALUES($1,$2) ON CONFLICT DO NOTHING',
+        [meKey, target.key]);
+    } else if (action === 'unlike') {
+      await dbQuery('DELETE FROM watch_profile_likes WHERE liker=$1 AND target=$2', [meKey, target.key]);
+    }
+    const stats = await profileStats(meKey, target.key);
+    return send(user.ws, { t: 'profile', action, ok: true, targetUserId: target.userId, stats });
+  } catch (e) {
+    console.error('handleProfile', action, e.message);
+    return fail('server-error', 'Erro ao salvar no perfil. Tenta de novo em instantes.');
+  }
 }
 
 // ---------- painel do CRIADOR (THS WATCH PARTY ADMIN) ----------
@@ -940,7 +1049,9 @@ function buildAdminSnapshot() {
       };
     });
   const allRooms = [...rooms.values()].map(r => ({
-    code: r.code, name: r.name, isPublic: r.isPublic, limit: r.limit,
+    code: r.code, name: r.name, description: r.description || '',
+    icon: ROOM_ICONS.includes(r.icon) ? r.icon : 'cinema',
+    isPublic: r.isPublic, limit: r.limit,
     count: visibleCount(r), totalMembers: r.members.size,
     ownerId: r.adminId, ownerName: (users.get(r.adminId) || {}).name || '—',
     watching: r.watch || null, createdAt: r.createdAt,
@@ -1199,11 +1310,15 @@ function handle(user, msg) {
       user.name = clean(msg.name, 24) || user.name;
       if (typeof msg.avatar === 'string' && msg.avatar.length < 120_000) user.avatar = msg.avatar;
       if (msg.avatar === null) user.avatar = null;
+      // Bio (v1.5.0): cliente antigo não manda e não apaga a que já existe.
+      if (typeof msg.bio === 'string') user.bio = clean(msg.bio, 160);
+      if (msg.bio === null) user.bio = '';
       if (user.accountId && accountsEnabled()) {
         let emoji = null, color = null;
         try { const a = JSON.parse(user.avatar || '{}'); emoji = a.e || null; color = a.c || null; } catch (_) {}
-        dbQuery('UPDATE watch_accounts SET name=$1, emoji=$2, color=$3 WHERE id=$4',
-          [user.name, emoji, color, user.accountId]).catch(e => console.error('update-profile db', e.message));
+        dbQuery('UPDATE watch_accounts SET name=$1, emoji=$2, color=$3, bio=$4 WHERE id=$5',
+          [user.name, emoji, color, user.bio || '', user.accountId])
+          .catch(e => console.error('update-profile db', e.message));
       }
       send(ws, { t: 'profile-updated', you: publicUser(user) });
       const room = rooms.get(user.roomCode || '');
@@ -1219,6 +1334,8 @@ function handle(user, msg) {
       while (rooms.has(code)) code = makeCode(6);
       const room = {
         code, name, limit,
+        description: clean(msg.description, 120),
+        icon: ROOM_ICONS.includes(msg.icon) ? msg.icon : 'cinema',
         isPublic: !!msg.isPublic,
         adminId: user.userId,
         members: new Map(), banned: new Set(), coAdmins: new Set(), chat: [],
@@ -1275,6 +1392,30 @@ function handle(user, msg) {
       for (const m of room.members.values()) sendToUser(m.userId, { t: 'room-chat', message: entry });
       return;
     }
+
+    case 'typing': {
+      // "Digitando…" de verdade (v1.5.0): repassa pros outros membros
+      // visíveis da sala. Rate-limit simples por usuário; parar de digitar
+      // (typing:false) sempre passa, pra indicador nunca ficar preso.
+      const room = rooms.get(user.roomCode || '');
+      if (!room) return;
+      const member = room.members.get(user.userId);
+      if (!member || member.invisible) return; // invisível não se revela digitando
+      const typing = !!msg.typing;
+      const t = now();
+      if (typing && user.lastTypingRelayAt && t - user.lastTypingRelayAt < TYPING_RATE_MS) return;
+      user.lastTypingRelayAt = typing ? t : 0;
+      for (const m of room.members.values()) {
+        if (m.userId !== user.userId && !m.invisible) {
+          sendToUser(m.userId, { t: 'typing', userId: user.userId, name: user.name, typing });
+        }
+      }
+      return;
+    }
+
+    case 'profile':
+      handleProfile(user, msg);
+      return;
 
     case 'voice-state': {
       const room = rooms.get(user.roomCode || '');
@@ -1580,6 +1721,9 @@ function handle(user, msg) {
       }
       if (action === 'update-room') {
         if (typeof msg.name === 'string' && clean(msg.name, 40)) room.name = clean(msg.name, 40);
+        if (typeof msg.description === 'string') room.description = clean(msg.description, 120);
+        if (msg.description === null) room.description = '';
+        if (ROOM_ICONS.includes(msg.icon)) room.icon = msg.icon;
         if (msg.limit != null) {
           const limit = Math.max(2, Math.min(MAX_ROOM_LIMIT, parseInt(msg.limit, 10) || room.limit));
           if (limit < room.members.size) {
@@ -1682,12 +1826,14 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true, app: 'ff-voice-party', version: SERVER_VERSION,
       features: ['camera', 'room-games', 'ludo-authority', 'watch-party', 'friend-requests',
-        'verified-seal', 'creator-admin', ...(accountsEnabled() ? ['accounts'] : [])],
+        'verified-seal', 'creator-admin', 'room-description', 'typing',
+        ...(accountsEnabled() ? ['accounts', 'profile-social'] : [])],
       storage: accountsEnabled() ? 'postgres' : 'memory',
       accounts: accountsEnabled(),
       google: { configured: googleConfigured() },
-      online: [...users.values()].filter(u => u.ws).length,
-      rooms: rooms.size, ts: now(),
+      online: [...users.values()].filter(u => u.ws && u.ws.readyState === 1).length,
+      // Só sala com gente: sala vazia na graça de reconexão não conta.
+      rooms: [...rooms.values()].filter(r => r.members.size > 0).length, ts: now(),
     }));
     return;
   }
@@ -1757,6 +1903,7 @@ wss.on('connection', (ws) => {
       if (accountRow) {
         u.accountId = accountRow.id;
         u.handle = accountRow.handle;
+        u.bio = accountRow.bio || '';
         u.verified = !!accountRow.verified || verifiedUsers.has(userId);
         u.isCreatorAccount = !!accountRow.is_creator;
         if (!msg.avatar) {
