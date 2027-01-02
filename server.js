@@ -6,6 +6,13 @@
 // valida turno/peça, gera o dado e joga por bots/desconectados/abandonados.
 // O relay 'game'/'game-to' (THS Party e Ludo antigo) segue intocado.
 //
+// v1.6.0 (THEUS PARTY, retrocompatível): reset escopado do Watch Party
+// (watch-admin action 'reset-watch-party', só com a chave do criador +
+// confirmação exata; apaga transacionalmente só as 6 tabelas watch_* e o
+// estado Watch em memória, sem derrubar salas/usuários de FF Voice, THS
+// Party e THS LUDO) e Google direto no Admin: sem criador reivindicado, o
+// Google + chave do Admin reivindica na hora, sem senha obrigatória (senha
+// pode ser criada depois pelo claim, mantendo o e-mail amarrado).
 // v1.5.0 (THEUS PARTY, retrocompatível): lista pública só com membro
 // visível E conectado, sala vazia some da lista na hora e é apagada após
 // graça curta de reconexão (20s), sala com descrição/ícone, "digitando"
@@ -26,7 +33,15 @@ const { WebSocketServer } = require('ws');
 const LudoEngine = require('./ludo-engine');
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = '1.5.0';
+const SERVER_VERSION = '1.6.0';
+// Reset escopado do Watch Party (v1.6.0): confirmação exata anti-acidente,
+// além da chave do criador. Só estas tabelas são apagadas — FF Voice, THS
+// Party e THS LUDO vivem em memória/protocolo e não têm tabela aqui.
+const WATCH_RESET_CONFIRM = 'APAGAR-WATCH-PARTY';
+const WATCH_TABLES = [
+  'watch_accounts', 'watch_sessions', 'watch_friendships',
+  'watch_follows', 'watch_profile_likes', 'watch_admin_state',
+];
 // Reivindicação do CRIADOR: só o app Admin (que só o criador tem) carrega o
 // segredo; aqui fica só o SHA-256 dele. A senha do criador ele cria dentro
 // do Admin e nunca passa pelo chat nem fica em código.
@@ -163,20 +178,55 @@ let creator = null; // {userId,name,passHash,salt,claimedAt,googleEmail}
 const googleStates = new Map(); // state -> {admin, exp}
 const googlePending = new Map(); // appCode -> {sub,email,name,admin,exp}
 let adminSaveTimer = null;
+let adminSaveInFlight = null; // Promise do INSERT em andamento, se houver
+let adminStateEpoch = 0; // sobe a cada reset: timer velho não grava de novo
+let watchResetInProgress = false;
 function persistAdminState() {
-  if (!accountsEnabled()) return;
+  // Durante o reset nada grava: o estado está sendo apagado e um INSERT
+  // atrasado ressuscitaria criador/selos/bans na tabela limpa.
+  if (!accountsEnabled() || watchResetInProgress) return;
   clearTimeout(adminSaveTimer);
-  adminSaveTimer = setTimeout(async () => {
-    try {
-      const value = JSON.stringify({
-        creator, verified: [...verifiedUsers],
-        bans: [...globalBans.entries()].map(([userId, v]) => ({ userId, ...v })),
-      });
-      await dbQuery(
-        `INSERT INTO watch_admin_state(key,value) VALUES('state',$1::jsonb)
-         ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, [value]);
-    } catch (e) { console.error('persistAdminState', e.message); }
+  const epoch = adminStateEpoch;
+  adminSaveTimer = setTimeout(() => {
+    adminSaveTimer = null;
+    if (epoch !== adminStateEpoch || watchResetInProgress) return;
+    const value = JSON.stringify({
+      creator, verified: [...verifiedUsers],
+      bans: [...globalBans.entries()].map(([userId, v]) => ({ userId, ...v })),
+    });
+    const save = (async () => {
+      try {
+        await dbQuery(
+          `INSERT INTO watch_admin_state(key,value) VALUES('state',$1::jsonb)
+           ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, [value]);
+      } catch (e) { console.error('persistAdminState', e.message); }
+      finally { if (adminSaveInFlight === save) adminSaveInFlight = null; }
+    })();
+    adminSaveInFlight = save;
   }, 300);
+}
+// Reset escopado do Watch Party (v1.6.0): apaga TODAS as linhas das 6
+// tabelas watch_* numa transação só e devolve as contagens por tabela
+// (sem nenhum dado pessoal). Se qualquer DELETE falhar, rollback e nada
+// muda — nem no banco, nem na memória (quem chama só limpa a memória
+// depois do commit).
+async function resetWatchPartyDb() {
+  const client = await dbPool.connect();
+  try {
+    await client.query('BEGIN');
+    const deleted = {};
+    for (const table of WATCH_TABLES) {
+      const r = await client.query(`DELETE FROM ${table}`);
+      deleted[table] = r.rowCount || 0;
+    }
+    await client.query('COMMIT');
+    return deleted;
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* conexão morta */ }
+    throw e;
+  } finally {
+    client.release();
+  }
 }
 async function loadAdminState() {
   try {
@@ -1080,7 +1130,11 @@ function buildAdminSnapshot() {
     rooms: allRooms,
     verified: [...verifiedUsers],
     bans: [...globalBans.entries()].map(([userId, v]) => ({ userId, name: v.name, ts: v.ts })),
-    creator: creator ? { name: creator.name, userId: creator.userId, claimedAt: creator.claimedAt } : null,
+    creator: creator ? {
+      name: creator.name, userId: creator.userId, claimedAt: creator.claimedAt,
+      // Só booleanos: e-mail do Google e hash de senha nunca saem daqui.
+      hasPassword: !!creator.passHash, googleLinked: !!creator.googleEmail,
+    } : null,
   };
 }
 function adminReply(user, action, extra) {
@@ -1089,14 +1143,107 @@ function adminReply(user, action, extra) {
 function adminError(user, action, code, message) {
   send(user.ws, { t: 'watch-admin', action, ok: false, code, message });
 }
+// Limpeza de memória do reset (v1.6.0), só depois do commit no banco.
+// Apaga só o estado Watch: criador, selos, bans globais, pedidos de
+// amizade, tokens do criador e retornos do Google pendentes. Usuário
+// conectado NÃO cai e sala nenhuma fecha (FF Voice/THS Party/LUDO seguem
+// na mesma sala): só perde a identidade de conta/selo/criador e continua
+// como convidado com o mesmo userId/nome/código. Amizades em memória,
+// código de amigo, convites e salas são compartilhados com os outros
+// apps e ficam intocados. Placeholder offline de conta (carregado só
+// pra lista de amigos) some de vez.
+function clearWatchMemory() {
+  creator = null;
+  verifiedUsers.clear();
+  globalBans.clear();
+  friendRequests.clear();
+  creatorTokens.clear();
+  googlePending.clear();
+  googleStates.clear();
+  const affectedRooms = new Set();
+  const affectedUsers = [];
+  for (const u of [...users.values()]) {
+    const hadWatchIdentity = !!(u.accountId || u.handle || u.verified ||
+      u.isCreatorAccount || u.isCreatorAdmin || u.creatorTokenOk);
+    if (!u.ws && u.accountId) {
+      if (u.friendCode && codeIndex.get(u.friendCode) === u.userId) {
+        codeIndex.delete(u.friendCode);
+      }
+      users.delete(u.userId);
+      continue;
+    }
+    if (!hadWatchIdentity) continue;
+    u.accountId = null;
+    u.handle = null;
+    u.verified = false;
+    u.isCreatorAccount = false;
+    u.isCreatorAdmin = false;
+    u.creatorTokenOk = false;
+    u.bio = '';
+    affectedUsers.push(u);
+    const room = u.roomCode ? rooms.get(u.roomCode) : null;
+    if (room) affectedRooms.add(room);
+  }
+  // Quem está na sala vê selo/@/CRIADOR sumirem; a sala continua de pé.
+  for (const room of affectedRooms) broadcastRoom(room);
+  for (const u of affectedUsers) if (u.ws) notifyFriendsPresence(u);
+  if (affectedUsers.length) broadcastPublicRooms();
+}
 async function handleWatchAdmin(user, msg) {
   const action = clean(msg.action, 28);
   if (action === 'status') {
     return adminReply(user, action, {
       claimed: !!creator, youAreCreator: !!user.isCreatorAdmin,
+      hasPassword: !!(creator && creator.passHash),
+      googleLinked: !!(creator && creator.googleEmail),
       storage: accountsEnabled() ? 'postgres' : 'memory',
       googleConfigured: googleConfigured(),
     });
+  }
+  if (action === 'reset-watch-party') {
+    // Apagar tudo do Watch Party e começar do zero (v1.6.0). Protegido
+    // pela chave do criador (só o app Admin carrega) + confirmação exata;
+    // não exige login de criador, pra funcionar mesmo com o criador
+    // reivindicado por outra conexão. Escopo fechado: só as 6 tabelas
+    // watch_* e o estado Watch em memória — salas/usuários de FF Voice,
+    // THS Party e THS LUDO não são derrubados.
+    const secret = String(msg.secret || '');
+    if (!secret || !safeEqualHex(sha256(secret), CREATOR_CLAIM_HASH)) {
+      return adminError(user, action, 'bad-secret',
+        'Este aparelho não tem a chave do criador. Nada foi apagado.');
+    }
+    if (String(msg.confirm || '') !== WATCH_RESET_CONFIRM) {
+      return adminError(user, action, 'bad-confirm',
+        'Confirmação incorreta. Nada foi apagado.');
+    }
+    if (!accountsEnabled()) {
+      return adminError(user, action, 'no-database',
+        'O banco permanente não está ligado neste servidor. Nada foi apagado.');
+    }
+    if (watchResetInProgress) {
+      return adminError(user, action, 'reset-in-progress',
+        'Já tem um reset do Watch Party acontecendo. Espera ele terminar.');
+    }
+    watchResetInProgress = true;
+    adminStateEpoch += 1; // timer de persistência já agendado não grava mais
+    clearTimeout(adminSaveTimer);
+    adminSaveTimer = null;
+    try {
+      // INSERT do estado do criador já em andamento termina ANTES do
+      // DELETE, pra linha dele ser apagada junto e não ressuscitar depois.
+      if (adminSaveInFlight) await adminSaveInFlight;
+      const deleted = await resetWatchPartyDb();
+      clearWatchMemory();
+      const total = WATCH_TABLES.reduce((sum, t) => sum + deleted[t], 0);
+      console.log('Reset do Watch Party concluído:', JSON.stringify(deleted));
+      return adminReply(user, action, { reset: true, deleted, total, claimed: false });
+    } catch (e) {
+      console.error('reset-watch-party', e.message);
+      return adminError(user, action, 'reset-failed',
+        'Não deu pra apagar agora (erro no banco). Nada foi apagado; tenta de novo.');
+    } finally {
+      watchResetInProgress = false;
+    }
   }
   if (action === 'claim') {
     const secret = String(msg.secret || '');
@@ -1111,10 +1258,15 @@ async function handleWatchAdmin(user, msg) {
       return adminError(user, action, 'invalid-password', 'Crie a senha do criador (6+ caracteres) dentro do Admin.');
     }
     const salt = crypto.randomBytes(16).toString('hex');
+    // Claim também é o caminho de criar/trocar a senha depois do Google
+    // direto (v1.6.0): mantém claimedAt e o e-mail do Google já amarrado
+    // (claim nunca troca o e-mail do criador).
     creator = {
-      userId: user.userId, name: clean(msg.name, 24) || user.name,
+      userId: user.userId,
+      name: clean(msg.name, 24) || (creator && creator.name) || user.name,
       passHash: scryptHash(password, salt), salt,
       claimedAt: creator ? creator.claimedAt : now(),
+      googleEmail: creator ? (creator.googleEmail || null) : null,
     };
     user.isCreatorAdmin = true;
     verifiedUsers.add(user.userId);
@@ -1124,7 +1276,13 @@ async function handleWatchAdmin(user, msg) {
   if (action === 'login') {
     if (!creator) {
       return adminError(user, action, 'not-claimed',
-        'O criador ainda não foi reivindicado neste servidor. Reivindique criando sua senha.');
+        'O criador ainda não foi reivindicado neste servidor. Entra com o Google ou reivindique criando sua senha.');
+    }
+    if (!creator.passHash || !creator.salt) {
+      // Criador reivindicado direto pelo Google (v1.6.0): ainda não tem
+      // senha. Mensagem clara, sem tentar conferir hash que não existe.
+      return adminError(user, action, 'no-password',
+        'O CRIADOR entrou pelo Google e ainda não tem senha. Entra com o Google ou cria a senha no Admin.');
     }
     const password = String(msg.password || '');
     if (!safeEqualHex(scryptHash(password, creator.salt), creator.passHash)) {
@@ -1138,8 +1296,13 @@ async function handleWatchAdmin(user, msg) {
     return adminReply(user, action, { snapshot: buildAdminSnapshot() });
   }
   if (action === 'google-login') {
-    // Google no Admin é só do criador: primeira vez amarra o e-mail dele
-    // (exige a chave do Admin), depois só esse e-mail entra.
+    // Google direto no Admin (v1.6.0), só do criador:
+    // - sem criador reivindicado: Google + chave do Admin reivindica na
+    //   hora, SEM senha obrigatória (passHash/salt null; a senha pode ser
+    //   criada depois pelo claim, que mantém este e-mail);
+    // - criador sem e-mail amarrado: Google + chave amarra o e-mail;
+    // - e-mail já amarrado: só esse Google entra (outro e-mail é recusado
+    //   mesmo com a chave), e o certo entra direto, sem chave.
     const pending = googlePending.get(clean(msg.code, 100));
     if (!pending || pending.exp < now()) {
       return adminError(user, action, 'google-expired', 'O retorno do Google expirou. Tenta de novo.');
@@ -1157,11 +1320,16 @@ async function handleWatchAdmin(user, msg) {
           'Este aparelho não tem a chave do criador. O Admin só funciona no celular do criador.');
       }
       if (!creator) {
-        return adminError(user, action, 'not-claimed',
-          'Reivindique o CRIADOR criando sua senha primeiro; depois o Google entra.');
+        creator = {
+          userId: user.userId,
+          name: clean(pending.name, 24) || clean(msg.name, 24) || user.name,
+          passHash: null, salt: null,
+          claimedAt: now(),
+          googleEmail: pending.email,
+        };
+      } else {
+        creator.googleEmail = pending.email;
       }
-      creator.googleEmail = pending.email;
-      persistAdminState();
     }
     user.isCreatorAdmin = true;
     creator.userId = user.userId;
@@ -1827,6 +1995,7 @@ const server = http.createServer(async (req, res) => {
       ok: true, app: 'ff-voice-party', version: SERVER_VERSION,
       features: ['camera', 'room-games', 'ludo-authority', 'watch-party', 'friend-requests',
         'verified-seal', 'creator-admin', 'room-description', 'typing',
+        'creator-google-direct', 'watch-reset',
         ...(accountsEnabled() ? ['accounts', 'profile-social'] : [])],
       storage: accountsEnabled() ? 'postgres' : 'memory',
       accounts: accountsEnabled(),
