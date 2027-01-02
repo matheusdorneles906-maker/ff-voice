@@ -6,6 +6,17 @@
 // valida turno/peça, gera o dado e joga por bots/desconectados/abandonados.
 // O relay 'game'/'game-to' (THS Party e Ludo antigo) segue intocado.
 //
+// v1.7.0 + Planeta (THEUS PARTY, retrocompatível): dono pode mostrar a
+// sala no globo ({globe:{enabled,countryCode,city}} no create-room e no
+// admin update-room). Só país (centro arredondado da tabela) + cidade
+// escrita pelo dono se ele quiser — nunca localização precisa, nunca o
+// centro do nearby. Lista do globo ({t:'list-globe-rooms'} ->
+// {t:'globe-rooms',rooms,countries}): só sala com gente conectada e
+// permissão do dono; public aparece pra todos, friends-only só pra
+// amigos do dono (e dono/membros), invite-only e nearby NUNCA aparecem.
+// approxPlace {country,countryCode,city,lat,lng} (lat/lng = centro do
+// país, 1 casa) também vai na lista pública quando o globo permite
+// pra quem está olhando. Reset apaga a configuração do Planeta das salas.
 // v1.7.0 (THEUS PARTY, retrocompatível): modos de entrada da sala
 // trocáveis pelo dono (public/invite-only/friends-only/nearby impostos
 // no join/list/convite; nearby só com localização aproximada arredondada
@@ -45,7 +56,7 @@ const { WebSocketServer } = require('ws');
 const LudoEngine = require('./ludo-engine');
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = '1.7.0';
+const SERVER_VERSION = '1.7.1';
 // Reset escopado do Watch Party (v1.6.0, ampliado na v1.7.0): confirmação
 // exata anti-acidente, além da chave do criador. Só estas tabelas são
 // apagadas — FF Voice, THS Party e THS LUDO vivem em memória/protocolo e
@@ -458,6 +469,84 @@ function nearbySummary(room, location) {
   }
   return summary;
 }
+// ---------- Planeta/globo: país da sala (opt-in do dono) ----------
+// Tabela compacta código,nome,lat,lon do CENTRO do país (1 casa decimal):
+// é o único ponto que sai do servidor — agrupado por país, nunca a
+// posição da pessoa nem o centro do nearby.
+const GLOBE_COUNTRIES = new Map(
+  ('BR,Brasil,-14.2,-51.9;IT,Itália,42.5,12.6;SD,Sudão,15.6,30.2;TD,Chade,15.4,18.7;IN,Índia,21.7,78.9;CN,China,35.8,104.2;RU,Rússia,61.5,96.0;US,Estados Unidos,39.5,-98.3;JP,Japão,36.2,138.2;FR,França,46.2,2.2;DE,Alemanha,51.2,10.4;GB,Reino Unido,54.5,-2.5;ES,Espanha,40.5,-3.8;PT,Portugal,39.4,-8.2;AR,Argentina,-36.5,-64.5;MX,México,23.6,-102.5;CA,Canadá,56.1,-106.3;AU,Austrália,-25.3,133.8;KR,Coreia do Sul,35.9,127.8;ID,Indonésia,-2.5,117.0;TR,Turquia,39.0,35.2;EG,Egito,26.8,30.8;NG,Nigéria,9.1,8.7;ZA,África do Sul,-30.6,22.9;CO,Colômbia,4.6,-74.3;CL,Chile,-35.7,-71.5;PE,Peru,-9.2,-75.0;VE,Venezuela,6.4,-66.6;EC,Equador,-1.8,-78.2;BO,Bolívia,-16.3,-63.6;PY,Paraguai,-23.4,-58.4;UY,Uruguai,-32.5,-55.8;UA,Ucrânia,48.4,31.2;PL,Polônia,51.9,19.1;NL,Países Baixos,52.1,5.3;BE,Bélgica,50.5,4.5;CH,Suíça,46.8,8.2;SE,Suécia,60.1,18.6;NO,Noruega,60.5,8.5;FI,Finlândia,61.9,25.8;GR,Grécia,39.1,21.8;SA,Arábia Saudita,23.9,45.1;AE,Emirados Árabes,23.4,53.9;TH,Tailândia,15.9,101.0;VN,Vietnã,14.1,108.3;PH,Filipinas,12.9,121.8;MY,Malásia,4.2,102.0;PK,Paquistão,30.4,69.3;BD,Bangladesh,23.7,90.4;IR,Irã,32.4,53.7;DZ,Argélia,28.0,1.7;MA,Marrocos,31.8,-7.1;LY,Líbia,26.3,17.2;ET,Etiópia,9.2,40.5;KE,Quênia,-0.0,37.9;AO,Angola,-11.2,17.9;MZ,Moçambique,-18.7,35.5;CD,RD Congo,-4.0,21.8;KZ,Cazaquistão,48.0,66.9;MN,Mongólia,46.9,103.8;NZ,Nova Zelândia,-40.9,174.9;GL,Groenlândia,71.7,-42.6;IS,Islândia,65.0,-19.0;CU,Cuba,21.5,-77.8;IE,Irlanda,53.1,-7.7;AT,Áustria,47.5,14.6;CZ,República Tcheca,49.8,15.5;RO,Romênia,45.9,25.0;HU,Hungria,47.2,19.5;DK,Dinamarca,56.3,9.5;MG,Madagascar,-18.8,46.9;NE,Níger,17.6,8.1;ML,Mali,17.6,-4.0;MR,Mauritânia,21.0,-10.9;TZ,Tanzânia,-6.4,34.9;NA,Namíbia,-23.0,18.5;BW,Botsuana,-22.3,24.7;ZM,Zâmbia,-13.1,27.9;ZW,Zimbábue,-19.0,29.1;MM,Mianmar,21.9,96.0;IQ,Iraque,33.2,43.7;AF,Afeganistão,33.9,67.7;UZ,Uzbequistão,41.4,64.6;TN,Tunísia,33.9,9.5;CM,Camarões,7.4,12.3;GH,Gana,8.0,-1.0;SN,Senegal,14.5,-14.4;IL,Israel,31.1,34.9;JO,Jordânia,30.6,36.2;SY,Síria,34.8,39.0;YE,Iêmen,15.6,48.5;OM,Omã,21.5,56.0;TW,Taiwan,23.7,121.0;GT,Guatemala,15.8,-90.2;CR,Costa Rica,9.8,-83.8;PA,Panamá,8.5,-80.8;DO,Rep. Dominicana,18.7,-70.2;HR,Croácia,45.1,15.2;RS,Sérvia,44.0,21.0;BG,Bulgária,42.7,25.5;CF,Rep. Centro-Africana,6.6,20.9;SS,Sudão do Sul,6.9,31.3;SO,Somália,5.2,46.2;GY,Guiana,4.9,-58.9;SR,Suriname,3.9,-56.0;PG,Papua-Nova Guiné,-6.3,144.0;LK,Sri Lanka,7.9,80.8;NP,Nepal,28.4,84.1;KH,Camboja,12.6,105.0;LA,Laos,19.9,102.5;BY,Belarus,53.7,27.9;EE,Estônia,58.6,25.0;LV,Letônia,56.9,24.6;LT,Lituânia,55.2,23.9;SK,Eslováquia,48.7,19.7;SI,Eslovênia,46.1,15.0;AQ,Antártida,-78.0,0.0').split(';').map(row => {
+    const [code, name, lat, lng] = row.split(',');
+    return [code, { code, name, lat: Number(lat), lng: Number(lng) }];
+  }));
+const normPlace = v => clean(v, 60).toLowerCase()
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+function globeCountryFrom(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const code = clean(raw.countryCode || raw.code, 4).toUpperCase();
+  if (GLOBE_COUNTRIES.has(code)) return GLOBE_COUNTRIES.get(code);
+  const name = normPlace(raw.country || raw.countryName);
+  if (name) {
+    for (const c of GLOBE_COUNTRIES.values()) {
+      if (normPlace(c.name) === name) return c;
+    }
+  }
+  // Derivação grosseira da localização aproximada já permitida: país de
+  // centro mais perto (sem geocoding externo). Longe de qualquer centro
+  // (oceano) não inventa país: devolve null e o app pede pra escolher.
+  const loc = roundApproxLocation(raw.location || raw.approxLocation);
+  if (loc) {
+    let best = null, bestKm = Infinity;
+    for (const c of GLOBE_COUNTRIES.values()) {
+      const km = distanceKm(loc, c);
+      if (km < bestKm) { bestKm = km; best = c; }
+    }
+    if (best && bestKm <= 2500) return best;
+  }
+  return null;
+}
+// Lê a configuração do Planeta de uma mensagem. Retorna
+// {present:false} (não mexe), {globe:null} (desligou) ou
+// {globe:{...}}; erro vira [code,message] igual ao applyEntryMode.
+function globeSettingFromMsg(msg) {
+  if (!msg) return { present: false };
+  let raw = null;
+  if (msg.globe != null) raw = msg.globe;
+  else if (msg.showOnGlobe != null || msg.globeEnabled != null) {
+    raw = { enabled: !!(msg.showOnGlobe != null ? msg.showOnGlobe : msg.globeEnabled),
+      ...(msg.approxPlace || {}) };
+  } else if (msg.approxPlace != null) raw = { enabled: true, ...msg.approxPlace };
+  if (raw == null) return { present: false };
+  if (raw === false || raw.enabled === false) return { globe: null };
+  const country = globeCountryFrom(raw);
+  if (!country) {
+    return ['globe-country-required',
+      'Pra mostrar no Planeta, escolhe o país da sala (só o país aparece, nunca seu endereço).'];
+  }
+  return { globe: {
+    country: country.name, countryCode: country.code,
+    // Cidade só se o dono escrever; texto limpo e curto, sem coordenada.
+    city: clean(raw.city, 40) || null,
+    lat: country.lat, lng: country.lng,
+  } };
+}
+function approxPlaceOf(room) {
+  if (!room.globe) return null;
+  return { country: room.globe.country, countryCode: room.globe.countryCode,
+    city: room.globe.city || null, lat: room.globe.lat, lng: room.globe.lng };
+}
+// Quem pode ver a sala NO GLOBO: gente conectada + permissão do dono +
+// modo que permite listar. invite-only/nearby nunca (nem pro dono: a
+// configuração fica guardada e volta a valer se o modo mudar).
+function canListGlobeRoom(room, forUserId) {
+  if (!room.globe || visibleCount(room) < 1) return false;
+  const mode = roomEntryMode(room);
+  if (mode === 'public') return true;
+  if (mode === 'friends-only') {
+    return room.adminId === forUserId || room.members.has(forUserId) ||
+      isFriendOf(forUserId, room.adminId);
+  }
+  return false;
+}
 function hasInvitePass(userId, roomCode) {
   return (inviteHistory.get(userId) || []).some(i =>
     i.to === userId && i.roomCode === roomCode &&
@@ -569,6 +658,8 @@ function roomView(room, forUserId) {
     isPublic: room.isPublic,
     entryMode: roomEntryMode(room), accessMode: accessModeOf(room),
     nearby: nearbySummary(room),
+    globe: room.globe ? { enabled: true, ...approxPlaceOf(room) } : null,
+    approxPlace: approxPlaceOf(room),
     limit: room.limit,
     adminId: room.adminId,
     ownerId: room.adminId,
@@ -615,48 +706,82 @@ function visibleCount(room) {
   return [...room.members.values()]
     .filter(m => !m.invisible && isConnected(m.userId)).length;
 }
+function roomListItem(r, forUserId, approx) {
+  return {
+    code: r.code, name: r.name, limit: r.limit,
+    description: r.description || '',
+    icon: ROOM_ICONS.includes(r.icon) ? r.icon : 'cinema',
+    isPublic: roomEntryMode(r) === 'public',
+    entryMode: roomEntryMode(r), accessMode: accessModeOf(r),
+    nearby: nearbySummary(r, approx),
+    // Planeta: só quando o dono permitiu E o modo deixa este usuário ver
+    // (invite/nearby nunca expõem lugar, mesmo na lista pública).
+    approxPlace: canListGlobeRoom(r, forUserId) ? approxPlaceOf(r) : null,
+    count: visibleCount(r),
+    adminName: (users.get(r.adminId) || {}).name || '—',
+    watching: watchingView(r, forUserId),
+    // v1.4.0 (THS WATCH PARTY): miniatura real quando houver (YouTube)
+    // e fileira de participantes visíveis pro cartão público.
+    // Sem userId/friendCode aqui: só o que o cartão mostra.
+    thumbnail: (r.watch && r.watch.thumb) || null,
+    members: [...r.members.values()]
+      .filter(m => !m.invisible && isConnected(m.userId))
+      // Ocultar presença: quem ligou não aparece no cartão pra não-amigos
+      // (a contagem continua real; amigos e a própria pessoa veem).
+      .filter(m => {
+        const u = users.get(m.userId);
+        if (!u || !u.prefs || !u.prefs.hidePresence) return true;
+        if (m.userId === forUserId) return true;
+        const set = friendships.get(forUserId || '');
+        return !!(set && set.has(m.userId));
+      })
+      .sort((a, b) => (b.userId === r.adminId) - (a.userId === r.adminId) || a.joinedAt - b.joinedAt)
+      .map(m => {
+        const u = users.get(m.userId);
+        return {
+          name: u ? u.name : m.name,
+          avatar: u ? u.avatar : null,
+          verified: u ? isVerifiedUser(u) : verifiedUsers.has(m.userId),
+          isCreator: u ? isCreatorUser(u) : false,
+          isOwner: m.userId === r.adminId,
+        };
+      }),
+  };
+}
 function publicRoomsList(forUserId, location) {
   const approx = roundApproxLocation(location);
   return [...rooms.values()]
     .filter(r => canListRoom(r, forUserId, approx))
-    .map(r => ({
-      code: r.code, name: r.name, limit: r.limit,
-      description: r.description || '',
-      icon: ROOM_ICONS.includes(r.icon) ? r.icon : 'cinema',
-      isPublic: roomEntryMode(r) === 'public',
-      entryMode: roomEntryMode(r), accessMode: accessModeOf(r),
-      nearby: nearbySummary(r, approx),
-      count: visibleCount(r),
-      adminName: (users.get(r.adminId) || {}).name || '—',
-      watching: watchingView(r, forUserId),
-      // v1.4.0 (THS WATCH PARTY): miniatura real quando houver (YouTube)
-      // e fileira de participantes visíveis pro cartão público.
-      // Sem userId/friendCode aqui: só o que o cartão mostra.
-      thumbnail: (r.watch && r.watch.thumb) || null,
-      members: [...r.members.values()]
-        .filter(m => !m.invisible && isConnected(m.userId))
-        // Ocultar presença: quem ligou não aparece no cartão pra não-amigos
-        // (a contagem continua real; amigos e a própria pessoa veem).
-        .filter(m => {
-          const u = users.get(m.userId);
-          if (!u || !u.prefs || !u.prefs.hidePresence) return true;
-          if (m.userId === forUserId) return true;
-          const set = friendships.get(forUserId || '');
-          return !!(set && set.has(m.userId));
-        })
-        .sort((a, b) => (b.userId === r.adminId) - (a.userId === r.adminId) || a.joinedAt - b.joinedAt)
-        .map(m => {
-          const u = users.get(m.userId);
-          return {
-            name: u ? u.name : m.name,
-            avatar: u ? u.avatar : null,
-            verified: u ? isVerifiedUser(u) : verifiedUsers.has(m.userId),
-            isCreator: u ? isCreatorUser(u) : false,
-            isOwner: m.userId === r.adminId,
-          };
-        }),
-    }))
+    .map(r => roomListItem(r, forUserId, approx))
     .sort((a, b) => b.count - a.count);
+}
+// Salas do Planeta pra este usuário + resumo agrupado por país (bolinha
+// branca por país no app: salas e pessoas reais, sem sala sem bolinha).
+function globeRoomsList(forUserId) {
+  return [...rooms.values()]
+    .filter(r => canListGlobeRoom(r, forUserId))
+    .map(r => roomListItem(r, forUserId, null))
+    .sort((a, b) => b.count - a.count);
+}
+function globeCountriesSummary(list) {
+  const byCode = new Map();
+  for (const r of list) {
+    const place = r.approxPlace;
+    if (!place) continue;
+    const cur = byCode.get(place.countryCode) || {
+      country: place.country, countryCode: place.countryCode,
+      lat: place.lat, lng: place.lng, roomCount: 0, peopleCount: 0,
+    };
+    cur.roomCount += 1;
+    cur.peopleCount += r.count | 0;
+    byCode.set(place.countryCode, cur);
+  }
+  return [...byCode.values()].sort((a, b) => b.peopleCount - a.peopleCount);
+}
+function globeRoomsPayload(forUserId, requestId) {
+  const list = globeRoomsList(forUserId);
+  return { t: 'globe-rooms', requestId: requestId || null,
+    rooms: list, countries: globeCountriesSummary(list) };
 }
 let adminNotifyTimer = null;
 function notifyAdmins() {
@@ -671,7 +796,10 @@ function notifyAdmins() {
   }, 400);
 }
 function broadcastPublicRooms() {
-  for (const u of users.values()) if (u.ws) send(u.ws, { t: 'public-rooms', rooms: publicRoomsList(u.userId) });
+  for (const u of users.values()) if (u.ws) {
+    send(u.ws, { t: 'public-rooms', rooms: publicRoomsList(u.userId) });
+    send(u.ws, globeRoomsPayload(u.userId));
+  }
 }
 function broadcastRoom(room) {
   for (const m of room.members.values()) {
@@ -2635,7 +2763,7 @@ function buildAdminSnapshot() {
     icon: ROOM_ICONS.includes(r.icon) ? r.icon : 'cinema',
     isPublic: roomEntryMode(r) === 'public', entryMode: roomEntryMode(r),
     accessMode: accessModeOf(r),
-    nearby: nearbySummary(r), limit: r.limit,
+    nearby: nearbySummary(r), approxPlace: approxPlaceOf(r), limit: r.limit,
     count: visibleCount(r), totalMembers: r.members.size,
     ownerId: r.adminId, ownerName: (users.get(r.adminId) || {}).name || '—',
     watching: watchingView(r, null), createdAt: r.createdAt,
@@ -2656,6 +2784,7 @@ function buildAdminSnapshot() {
       online: [...users.values()].filter(u => u.ws).length,
       rooms: rooms.size,
       publicRooms: allRooms.filter(r => r.isPublic).length,
+      globeRooms: allRooms.filter(r => r.approxPlace && r.count > 0).length,
       privateRooms: allRooms.filter(r => !r.isPublic).length,
       accounts: accountsEnabled(),
       storage: accountsEnabled() ? 'postgres' : 'memory',
@@ -2704,6 +2833,9 @@ function clearWatchMemory() {
   for (const room of rooms.values()) {
     room.videoLikes = null;
     if (room.watch) room.watch.likes = 0;
+    // Planeta: configuração de lugar apaga junto no reset (a sala fica,
+    // mas some do globo até o dono ligar de novo).
+    if (room.globe) { room.globe = null; }
   }
   const affectedRooms = new Set();
   const affectedUsers = [];
@@ -2735,7 +2867,8 @@ function clearWatchMemory() {
   // Quem está na sala vê selo/@/CRIADOR sumirem; a sala continua de pé.
   for (const room of affectedRooms) broadcastRoom(room);
   for (const u of affectedUsers) if (u.ws) notifyFriendsPresence(u);
-  if (affectedUsers.length) broadcastPublicRooms();
+  // Globo zerou mesmo se ninguém tinha identidade Watch: avisa todo mundo.
+  broadcastPublicRooms();
 }
 async function handleWatchAdmin(user, msg) {
   const action = clean(msg.action, 28);
@@ -3067,7 +3200,7 @@ function handle(user, msg) {
         isPublic: !!msg.isPublic,
         entryMode: explicitMode || (msg.isPublic ? 'public' : 'invite-only'),
         legacyCodeJoin: !explicitMode && !msg.isPublic,
-        nearby: null, watchInternal: null, videoLikes: null,
+        nearby: null, globe: null, watchInternal: null, videoLikes: null,
         inviteCode: makeCode(10),
         adminId: user.userId,
         members: new Map(), banned: new Set(), coAdmins: new Set(), chat: [],
@@ -3078,6 +3211,9 @@ function handle(user, msg) {
         const entryError = applyEntryMode(room, explicitMode, msg);
         if (entryError) return err(ws, entryError[0], entryError[1]);
       }
+      const globeSetting = globeSettingFromMsg(msg);
+      if (Array.isArray(globeSetting)) return err(ws, globeSetting[0], globeSetting[1]);
+      if (globeSetting.present !== false) room.globe = globeSetting.globe;
       rooms.set(code, room);
       joinRoom(user, room);
       return;
@@ -3112,6 +3248,12 @@ function handle(user, msg) {
         requestId: clean(msg.requestId, 64) || null,
         rooms: publicRoomsList(user.userId, msg.location || msg.approxLocation),
       });
+      return;
+
+    case 'list-globe-rooms':
+      // Planeta: só salas reais com gente, permissão do dono e modo que
+      // pode listar pra este usuário (ver canListGlobeRoom).
+      send(ws, globeRoomsPayload(user.userId, clean(msg.requestId, 64) || null));
       return;
 
     case 'set-prefs': {
@@ -3644,7 +3786,8 @@ function handle(user, msg) {
         return;
       }
       // Documentado: update-room {name?,description?,icon?,limit?,
-      // entryMode?,location?}. Aliases do app antigo: set-access
+      // entryMode?,location?,globe?{enabled,countryCode,city}}.
+      // Aliases do app antigo: set-access
       // {mode|accessMode,approxLocation}, rename {name}, set-limit {limit}
       // — todos só do dono, como o update-room.
       if (action === 'update-room' || action === 'set-access' ||
@@ -3667,6 +3810,9 @@ function handle(user, msg) {
           room.limit = limit;
         }
         if (msg.rotateInviteCode === true) room.inviteCode = makeCode(10);
+        const globeSetting = globeSettingFromMsg(msg);
+        if (Array.isArray(globeSetting)) return err(ws, globeSetting[0], globeSetting[1]);
+        if (globeSetting.present !== false) room.globe = globeSetting.globe;
         if (msg.entryMode != null || msg.accessMode != null || msg.mode != null) {
           const entryError = applyEntryMode(room,
             msg.entryMode != null ? msg.entryMode
@@ -3784,9 +3930,10 @@ const server = http.createServer(async (req, res) => {
         'verified-seal', 'creator-admin', 'room-description', 'typing',
         'creator-google-direct', 'watch-reset', 'home-invites',
         'room-entry-modes', 'nearby-rooms', 'chat-mentions', 'chat-media',
+        'globe-rooms',
         ...(accountsEnabled()
           ? ['accounts', 'profile-social', 'watch-profile', 'watch-stats',
-             'watch-history', 'watch-gallery', 'video-likes']
+             'watch-history', 'watch-gallery', 'video-likes', 'planet-globe', 'keep-connected']
           : [])],
       storage: accountsEnabled() ? 'postgres' : 'memory',
       accounts: accountsEnabled(),
@@ -3901,6 +4048,8 @@ wss.on('connection', (ws) => {
         you: publicUser(u),
         friends: friendsList(userId),
         publicRooms: publicRoomsList(userId),
+        globeRooms: globeRoomsList(userId),
+        globeCountries: globeCountriesSummary(globeRoomsList(userId)),
         invites: inviteHistory.get(userId) || [],
         pendingInvites: pendingInvitesFor(userId),
         prefs: {
@@ -3912,6 +4061,7 @@ wss.on('connection', (ws) => {
         friendRequests: friendRequests.get(userId) || [],
         server: {
           version: SERVER_VERSION, accounts: accountsEnabled(),
+          features: ['room-entry-modes', 'nearby-rooms', 'globe-rooms'],
           storage: accountsEnabled() ? 'postgres' : 'memory',
           googleConfigured: googleConfigured(),
         },
