@@ -22,10 +22,18 @@ const { WebSocketServer } = require('ws');
 const LudoEngine = require('./ludo-engine');
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = '1.3.0';
+const SERVER_VERSION = '1.3.1';
 // Reivindicação do CRIADOR: só o app Admin (que só o criador tem) carrega o
 // segredo; aqui fica só o SHA-256 dele. A senha do criador ele cria dentro
 // do Admin e nunca passa pelo chat nem fica em código.
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const GOOGLE_REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI ||
+  'https://ff-voice-party.onrender.com/api/auth/google/callback';
+const GOOGLE_AUTH_URL = process.env.GOOGLE_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_TOKEN_URL = process.env.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+const GOOGLE_TOKENINFO_URL = process.env.GOOGLE_TOKENINFO_URL || 'https://oauth2.googleapis.com/tokeninfo';
+const googleConfigured = () => !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET);
 const CREATOR_CLAIM_HASH = process.env.CREATOR_CLAIM_HASH ||
   '949050a9ea415dd5166353dc2ebed09b3d4d2a273ab6e382d971534150d44d13';
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sem 0/O/1/I/L
@@ -92,6 +100,9 @@ async function initDb() {
     recovery_hash text NOT NULL, verified boolean NOT NULL DEFAULT false,
     is_creator boolean NOT NULL DEFAULT false, emoji text, color text,
     friend_code text UNIQUE NOT NULL, created_at bigint NOT NULL)`);
+  await dbQuery(`ALTER TABLE watch_accounts ADD COLUMN IF NOT EXISTS google_sub text`);
+  await dbQuery(`CREATE UNIQUE INDEX IF NOT EXISTS watch_accounts_google_sub_idx
+    ON watch_accounts(google_sub) WHERE google_sub IS NOT NULL`);
   await dbQuery(`CREATE TABLE IF NOT EXISTS watch_sessions (
     token_hash text PRIMARY KEY, account_id text NOT NULL, created_at bigint NOT NULL)`);
   await dbQuery(`CREATE TABLE IF NOT EXISTS watch_friendships (
@@ -132,7 +143,9 @@ const verifiedUsers = new Set();
 const globalBans = new Map(); // userId -> {name, ts}
 const friendRequests = new Map(); // targetUserId -> [{from,fromName,fromHandle,fromVerified,ts}]
 const creatorTokens = new Map(); // token -> {userId, exp}
-let creator = null; // {userId,name,passHash,salt,claimedAt}
+let creator = null; // {userId,name,passHash,salt,claimedAt,googleEmail}
+const googleStates = new Map(); // state -> {admin, exp}
+const googlePending = new Map(); // appCode -> {sub,email,name,admin,exp}
 let adminSaveTimer = null;
 function persistAdminState() {
   if (!accountsEnabled()) return;
@@ -665,6 +678,7 @@ async function handleAccount(user, ws, msg) {
       t: 'account', action, ok: true,
       accountsEnabled: accountsEnabled(),
       storage: accountsEnabled() ? 'postgres' : 'memory',
+      googleConfigured: googleConfigured(),
     });
   }
   if (action === 'logout') {
@@ -752,6 +766,70 @@ async function handleAccount(user, ws, msg) {
       const session = await createSession(row.id);
       const fresh = (await dbQuery('SELECT * FROM watch_accounts WHERE id=$1', [row.id])).rows[0];
       return send(ws, { t: 'account', action, ok: true, session, you: accountYou(fresh), recoveryCode });
+    }
+    if (action === 'google') {
+      // Código de uso único que voltou do retorno do Google pro app.
+      const pending = googlePending.get(clean(msg.code, 100));
+      if (!pending || pending.exp < now()) {
+        return accountError(ws, action, 'google-expired', 'O retorno do Google expirou. Toca em Entrar com o Google de novo.');
+      }
+      googlePending.delete(clean(msg.code, 100));
+      let r = await dbQuery('SELECT * FROM watch_accounts WHERE google_sub=$1', [pending.sub]);
+      if (!r.rows.length) {
+        // Mesmo e-mail já tem conta com senha: liga o Google nela (e-mail
+        // verificado pelo Google), amigos e selo preservados.
+        r = await dbQuery('SELECT * FROM watch_accounts WHERE email=$1', [pending.email]);
+        if (r.rows.length) {
+          await dbQuery('UPDATE watch_accounts SET google_sub=$1 WHERE id=$2', [pending.sub, r.rows[0].id]);
+          r = await dbQuery('SELECT * FROM watch_accounts WHERE id=$1', [r.rows[0].id]);
+        }
+      }
+      if (r.rows.length) {
+        const session = await createSession(r.rows[0].id);
+        return send(ws, { t: 'account', action, ok: true, session, you: accountYou(r.rows[0]), viaGoogle: true });
+      }
+      // Primeira vez: pede nome/@ pra terminar de criar a conta.
+      const pendingToken = crypto.randomBytes(24).toString('hex');
+      googlePending.set(pendingToken, { ...pending, exp: now() + 10 * 60_000, profile: true });
+      return send(ws, {
+        t: 'account', action, ok: true, needProfile: true, pendingToken,
+        email: pending.email, name: pending.name || '',
+      });
+    }
+    if (action === 'google-register') {
+      const pending = googlePending.get(clean(msg.pendingToken, 100));
+      if (!pending || !pending.profile || pending.exp < now()) {
+        return accountError(ws, action, 'google-expired', 'O retorno do Google expirou. Toca em Entrar com o Google de novo.');
+      }
+      const name = clean(msg.name, 24) || pending.name || 'Jogador';
+      const handle = clean(msg.handle, 20).toLowerCase().replace(/^@/, '');
+      if (!/^[a-z0-9_]{3,20}$/.test(handle)) {
+        return accountError(ws, action, 'invalid-handle', 'O @ precisa ter 3 a 20 letras/números, sem espaço. Ex.: matheus_ths');
+      }
+      const clash = await dbQuery('SELECT 1 FROM watch_accounts WHERE handle=$1', [handle]);
+      if (clash.rows.length) return accountError(ws, action, 'handle-taken', 'Esse @ já é de outra pessoa. Escolhe outro!');
+      let friendCode = makeCode(6);
+      for (let i = 0; i < 20; i++) {
+        const c = await dbQuery('SELECT 1 FROM watch_accounts WHERE friend_code=$1', [friendCode]);
+        if (!c.rows.length && !codeIndex.has(friendCode)) break;
+        friendCode = makeCode(6);
+      }
+      const id = 'acc_' + crypto.randomBytes(9).toString('hex');
+      const salt = crypto.randomBytes(16).toString('hex');
+      const recoveryCode = makeRecoveryCode();
+      await dbQuery(
+        `INSERT INTO watch_accounts(id,name,handle,email,pass_hash,salt,recovery_hash,
+           verified,is_creator,emoji,color,friend_code,created_at,google_sub)
+         VALUES($1,$2,$3,$4,$5,$6,$7,false,false,$8,$9,$10,$11,$12)`,
+        [id, name, handle, pending.email,
+         scryptHash(crypto.randomBytes(24).toString('hex'), salt), salt,
+         sha256(recoveryCode.replace('-', '')),
+         clean(msg.emoji, 8) || '🍿', clean(msg.color, 16) || '#ff2e78',
+         friendCode, now(), pending.sub]);
+      googlePending.delete(clean(msg.pendingToken, 100));
+      const session = await createSession(id);
+      const row = (await dbQuery('SELECT * FROM watch_accounts WHERE id=$1', [id])).rows[0];
+      return send(ws, { t: 'account', action, ok: true, session, you: accountYou(row), recoveryCode, viaGoogle: true });
     }
     return accountError(ws, action, 'unknown-action', 'Ação de conta desconhecida.');
   } catch (e) {
@@ -849,6 +927,7 @@ async function handleWatchAdmin(user, msg) {
     return adminReply(user, action, {
       claimed: !!creator, youAreCreator: !!user.isCreatorAdmin,
       storage: accountsEnabled() ? 'postgres' : 'memory',
+      googleConfigured: googleConfigured(),
     });
   }
   if (action === 'claim') {
@@ -886,6 +965,38 @@ async function handleWatchAdmin(user, msg) {
     user.isCreatorAdmin = true;
     creator.userId = user.userId;
     if (clean(msg.name, 24)) creator.name = clean(msg.name, 24);
+    verifiedUsers.add(user.userId);
+    persistAdminState();
+    return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+  }
+  if (action === 'google-login') {
+    // Google no Admin é só do criador: primeira vez amarra o e-mail dele
+    // (exige a chave do Admin), depois só esse e-mail entra.
+    const pending = googlePending.get(clean(msg.code, 100));
+    if (!pending || pending.exp < now()) {
+      return adminError(user, action, 'google-expired', 'O retorno do Google expirou. Tenta de novo.');
+    }
+    googlePending.delete(clean(msg.code, 100));
+    if (creator && creator.googleEmail) {
+      if (pending.email !== creator.googleEmail) {
+        return adminError(user, action, 'google-not-creator',
+          'Esse Google não é o do criador. O Admin é restrito ao criador.');
+      }
+    } else {
+      const secret = String(msg.secret || '');
+      if (!secret || !safeEqualHex(sha256(secret), CREATOR_CLAIM_HASH)) {
+        return adminError(user, action, 'bad-secret',
+          'Este aparelho não tem a chave do criador. O Admin só funciona no celular do criador.');
+      }
+      if (!creator) {
+        return adminError(user, action, 'not-claimed',
+          'Reivindique o CRIADOR criando sua senha primeiro; depois o Google entra.');
+      }
+      creator.googleEmail = pending.email;
+      persistAdminState();
+    }
+    user.isCreatorAdmin = true;
+    creator.userId = user.userId;
     verifiedUsers.add(user.userId);
     persistAdminState();
     return adminReply(user, action, { snapshot: buildAdminSnapshot() });
@@ -1420,8 +1531,70 @@ function handle(user, msg) {
 }
 
 // ---------- HTTP + WebSocket ----------
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = (req.url || '/').split('?')[0];
+  const query = new URL(req.url || '/', 'http://localhost').searchParams;
+  if (url === '/api/auth/google/start') {
+    if (!googleConfigured()) {
+      res.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<h1>Login com Google ainda não foi ligado</h1><p>O criador ainda não configurou as chaves do Google no servidor.</p>');
+      return;
+    }
+    const state = crypto.randomBytes(18).toString('hex');
+    googleStates.set(state, { admin: query.get('admin') === '1', exp: now() + 10 * 60_000 });
+    const params = new URLSearchParams({
+      client_id: GOOGLE_CLIENT_ID, redirect_uri: GOOGLE_REDIRECT_URI,
+      response_type: 'code', scope: 'openid email profile', state,
+      prompt: 'select_account',
+    });
+    res.writeHead(302, { Location: GOOGLE_AUTH_URL + '?' + params.toString() });
+    res.end();
+    return;
+  }
+  if (url === '/api/auth/google/callback') {
+    const fail = message => {
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<meta name="viewport" content="width=device-width,initial-scale=1">' +
+        '<body style="background:#0b0714;color:#f4efff;font-family:sans-serif;text-align:center;padding:48px 20px">' +
+        '<h1>😕 Não deu pra entrar com o Google</h1><p>' + message + '</p>' +
+        '<p>Volta pro aplicativo e tenta de novo.</p></body>');
+    };
+    if (!googleConfigured()) return fail('O login com Google ainda não foi ligado pelo criador.');
+    const stateInfo = googleStates.get(query.get('state') || '');
+    if (!stateInfo || stateInfo.exp < now()) return fail('Esse retorno expirou.');
+    googleStates.delete(query.get('state'));
+    const code = query.get('code');
+    if (!code) return fail('O Google não devolveu o código de entrada.');
+    try {
+      const tokenRes = await fetch(GOOGLE_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code, client_id: GOOGLE_CLIENT_ID, client_secret: GOOGLE_CLIENT_SECRET,
+          redirect_uri: GOOGLE_REDIRECT_URI, grant_type: 'authorization_code',
+        }).toString(),
+      });
+      const tokenData = await tokenRes.json();
+      if (!tokenRes.ok || !tokenData.id_token) return fail('O Google recusou a troca do código.');
+      const infoRes = await fetch(GOOGLE_TOKENINFO_URL + '?id_token=' + encodeURIComponent(tokenData.id_token));
+      const info = await infoRes.json();
+      if (!infoRes.ok || !info.sub || !info.email) return fail('Não consegui confirmar sua conta Google.');
+      if (info.aud && info.aud !== GOOGLE_CLIENT_ID) return fail('Conta Google de outro aplicativo.');
+      if (String(info.email_verified) !== 'true') return fail('Seu e-mail do Google ainda não é verificado.');
+      const appCode = crypto.randomBytes(24).toString('hex');
+      googlePending.set(appCode, {
+        sub: String(info.sub), email: String(info.email).toLowerCase(),
+        name: clean(info.name, 24), admin: !!stateInfo.admin, exp: now() + 5 * 60_000,
+      });
+      const scheme = stateInfo.admin ? 'thswatchadmin' : 'thswatch';
+      res.writeHead(302, { Location: scheme + '://auth?code=' + appCode });
+      res.end();
+      return;
+    } catch (e) {
+      console.error('google callback', e.message);
+      return fail('Erro ao falar com o Google. Tenta de novo em instantes.');
+    }
+  }
   if (url === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
@@ -1430,6 +1603,7 @@ const server = http.createServer((req, res) => {
         'verified-seal', 'creator-admin', ...(accountsEnabled() ? ['accounts'] : [])],
       storage: accountsEnabled() ? 'postgres' : 'memory',
       accounts: accountsEnabled(),
+      google: { configured: googleConfigured() },
       online: [...users.values()].filter(u => u.ws).length,
       rooms: rooms.size, ts: now(),
     }));
@@ -1527,6 +1701,7 @@ wss.on('connection', (ws) => {
         server: {
           version: SERVER_VERSION, accounts: accountsEnabled(),
           storage: accountsEnabled() ? 'postgres' : 'memory',
+          googleConfigured: googleConfigured(),
         },
         roomCode: u.roomCode,
       });

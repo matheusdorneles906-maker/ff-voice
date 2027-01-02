@@ -24,3 +24,11 @@ services:
       # string só aqui no painel do Render, nunca no chat/código.
       - key: DATABASE_URL
         sync: false
+      # Login com Google (THS WATCH PARTY). Cliente OAuth tipo
+      # "Aplicativo da Web" no Google Cloud, redirect URI:
+      # https://ff-voice-party.onrender.com/api/auth/google/callback
+      # Cole as chaves só aqui no painel do Render, nunca no chat/código.
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false

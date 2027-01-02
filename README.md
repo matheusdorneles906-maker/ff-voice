@@ -59,3 +59,20 @@ mesmo endereço, sem reset. Novidades:
   quando o banco está ligado.
 - `GET /api/health` reporta `version`, `storage` (postgres/memory) e
   `accounts` (true/false).
+
+
+## Login com Google (v1.3.1, THS WATCH PARTY)
+
+- Rotas: `GET /api/auth/google/start` (Admin: `?admin=1`) e callback
+  exato `GET /api/auth/google/callback`.
+- No Google Cloud, crie um cliente OAuth do tipo **Aplicativo da Web**
+  e cadastre o URI de redirecionamento:
+  `https://ff-voice-party.onrender.com/api/auth/google/callback`
+- Cole `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET` **só** nas
+  Environment Variables do serviço no Render (nunca no chat/APK).
+- Sem as chaves, o health reporta `google.configured: false` e o botão
+  não aparece nos apps (sem função falsa).
+- Primeira entrada cria a conta pedindo nome/@ único; Google com o
+  mesmo e-mail de uma conta existente vincula nela. No Admin, o Google
+  é restrito ao criador (primeira vez amarra o e-mail com a chave do
+  Admin; depois só esse e-mail entra).
