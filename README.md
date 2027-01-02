@@ -37,3 +37,25 @@ e tenta de novo sozinho).
   aparelho e reata as amizades ao reconectar).
 - Sem servidor TURN: a voz usa STUN público. Em redes muito restritas
   (NAT simétrico, alguns Wi-Fi corporativos) a voz pode não conectar.
+
+## v1.3.0 — THS WATCH PARTY + Admin do criador + contas
+
+Retrocompatível: FF VOICE PARTY, THS PARTY e THS LUDO continuam iguais,
+mesmo endereço, sem reset. Novidades:
+
+- Conta com e-mail, @ único, senha (hash scrypt) e código de recuperação.
+  **Exige banco permanente Postgres**: crie um projeto no Neon e cole a
+  connection string SÓ na variável `DATABASE_URL` do serviço no Render
+  (Environment Variables). Nunca mande a connection string pelo chat.
+  Sem `DATABASE_URL`, as contas ficam desligadas com erro claro no app
+  (nada de conta temporária) e o resto continua funcionando.
+- Pedidos de amizade com aceitar/recusar, selo verificado (só o criador
+  dá/tira), título do que assistem nas salas públicas.
+- Painel do CRIADOR (app Admin separado): ver online e todas as salas
+  (públicas/privadas) e o que assistem, entrar invisível, fechar sala,
+  expulsar, banir/desbanir, verificado, aviso geral. A reivindicação do
+  criador exige a chave que mora só no APK Admin; a senha ele cria dentro
+  do Admin. Estado do criador/selos/bans também persiste no Postgres
+  quando o banco está ligado.
+- `GET /api/health` reporta `version`, `storage` (postgres/memory) e
+  `accounts` (true/false).

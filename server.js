@@ -5,6 +5,16 @@
 // Também hospeda a autoridade do THS LUDO (mensagens {t:'ludo'}): o servidor
 // valida turno/peça, gera o dado e joga por bots/desconectados/abandonados.
 // O relay 'game'/'game-to' (THS Party e Ludo antigo) segue intocado.
+//
+// v1.3.0 (THS WATCH PARTY, retrocompatível — FF Voice Party, THS Party e
+// THS LUDO seguem iguais): conta com e-mail/@ único/senha/recuperação,
+// pedidos de amizade com aceitar/recusar, selo verificado, CRIADOR com
+// painel Admin (ver salas públicas/privadas e o que assistem, entrar
+// invisível, fechar sala, expulsar, banir/desbanir, verificado, aviso
+// geral) e título do vídeo nas salas públicas. Contas e estado do criador
+// moram no Postgres permanente (DATABASE_URL); sem banco, contas ficam
+// DESLIGADAS com erro claro (nada de conta temporária fingindo permanente)
+// e o resto (salas/voz/chat/jogos) continua funcionando em memória.
 'use strict';
 const http = require('http');
 const crypto = require('crypto');
@@ -12,6 +22,12 @@ const { WebSocketServer } = require('ws');
 const LudoEngine = require('./ludo-engine');
 
 const PORT = process.env.PORT || 8080;
+const SERVER_VERSION = '1.3.0';
+// Reivindicação do CRIADOR: só o app Admin (que só o criador tem) carrega o
+// segredo; aqui fica só o SHA-256 dele. A senha do criador ele cria dentro
+// do Admin e nunca passa pelo chat nem fica em código.
+const CREATOR_CLAIM_HASH = process.env.CREATOR_CLAIM_HASH ||
+  '949050a9ea415dd5166353dc2ebed09b3d4d2a273ab6e382d971534150d44d13';
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sem 0/O/1/I/L
 const MAX_ROOM_LIMIT = 8;
 const EMPTY_ROOM_GRACE_MS = 45_000; // tempo pra reconectar numa sala que esvaziou
@@ -45,6 +61,61 @@ function makeCode(len) {
 const clean = (v, max) => String(v == null ? '' : v).trim().slice(0, max);
 const now = () => Date.now();
 
+// ---------- banco permanente (contas) ----------
+let dbPool = null;
+let dbReady = false;
+if (process.env.DATABASE_URL) {
+  try {
+    const { Pool } = require(process.env.WATCH_DB_MODULE || 'pg');
+    const url = process.env.DATABASE_URL;
+    dbPool = new Pool({
+      connectionString: url,
+      max: 5,
+      ssl: /neon\.tech|sslmode=require/.test(url) ? { rejectUnauthorized: false } : undefined,
+    });
+    dbPool.on('error', e => console.error('db pool error', e.message));
+  } catch (e) {
+    console.error('DATABASE_URL presente mas o driver pg não carregou:', e.message);
+    dbPool = null;
+  }
+}
+const accountsEnabled = () => !!(dbPool && dbReady);
+async function dbQuery(text, params) {
+  if (!dbPool) throw new Error('sem banco');
+  return dbPool.query(text, params);
+}
+async function initDb() {
+  if (!dbPool) { console.log('Sem DATABASE_URL: contas desligadas, salas em memória.'); return; }
+  await dbQuery(`CREATE TABLE IF NOT EXISTS watch_accounts (
+    id text PRIMARY KEY, name text NOT NULL, handle text UNIQUE NOT NULL,
+    email text UNIQUE NOT NULL, pass_hash text NOT NULL, salt text NOT NULL,
+    recovery_hash text NOT NULL, verified boolean NOT NULL DEFAULT false,
+    is_creator boolean NOT NULL DEFAULT false, emoji text, color text,
+    friend_code text UNIQUE NOT NULL, created_at bigint NOT NULL)`);
+  await dbQuery(`CREATE TABLE IF NOT EXISTS watch_sessions (
+    token_hash text PRIMARY KEY, account_id text NOT NULL, created_at bigint NOT NULL)`);
+  await dbQuery(`CREATE TABLE IF NOT EXISTS watch_friendships (
+    a text NOT NULL, b text NOT NULL, PRIMARY KEY (a, b))`);
+  await dbQuery(`CREATE TABLE IF NOT EXISTS watch_admin_state (
+    key text PRIMARY KEY, value jsonb NOT NULL)`);
+  dbReady = true;
+  console.log('Banco permanente ligado: contas ativas.');
+  await loadAdminState();
+}
+function scryptHash(password, salt) {
+  return crypto.scryptSync(String(password), String(salt), 64).toString('hex');
+}
+function safeEqualHex(a, b) {
+  try {
+    const ba = Buffer.from(String(a), 'hex'), bb = Buffer.from(String(b), 'hex');
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+  } catch (_) { return false; }
+}
+const sha256 = v => crypto.createHash('sha256').update(String(v)).digest('hex');
+function makeRecoveryCode() {
+  return makeCode(4) + '-' + makeCode(4);
+}
+
 // ---------- estado ----------
 /** userId -> {userId,name,friendCode,avatar,ws,roomCode,lastSeen} */
 const users = new Map();
@@ -56,6 +127,46 @@ const friendships = new Map();
 const rooms = new Map();
 /** userId -> [convites] */
 const inviteHistory = new Map();
+/** THS WATCH PARTY: selo verificado, ban global, criador, pedidos de amizade */
+const verifiedUsers = new Set();
+const globalBans = new Map(); // userId -> {name, ts}
+const friendRequests = new Map(); // targetUserId -> [{from,fromName,fromHandle,fromVerified,ts}]
+const creatorTokens = new Map(); // token -> {userId, exp}
+let creator = null; // {userId,name,passHash,salt,claimedAt}
+let adminSaveTimer = null;
+function persistAdminState() {
+  if (!accountsEnabled()) return;
+  clearTimeout(adminSaveTimer);
+  adminSaveTimer = setTimeout(async () => {
+    try {
+      const value = JSON.stringify({
+        creator, verified: [...verifiedUsers],
+        bans: [...globalBans.entries()].map(([userId, v]) => ({ userId, ...v })),
+      });
+      await dbQuery(
+        `INSERT INTO watch_admin_state(key,value) VALUES('state',$1::jsonb)
+         ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, [value]);
+    } catch (e) { console.error('persistAdminState', e.message); }
+  }, 300);
+}
+async function loadAdminState() {
+  try {
+    const r = await dbQuery(`SELECT value FROM watch_admin_state WHERE key='state'`);
+    if (!r.rows.length) return;
+    const v = typeof r.rows[0].value === 'string' ? JSON.parse(r.rows[0].value) : r.rows[0].value;
+    if (v.creator) creator = v.creator;
+    for (const id of v.verified || []) verifiedUsers.add(id);
+    for (const b of v.bans || []) globalBans.set(b.userId, { name: b.name, ts: b.ts });
+    console.log('Estado do criador carregado do banco.');
+  } catch (e) { console.error('loadAdminState', e.message); }
+}
+function isVerifiedUser(u) {
+  return !!(u && (u.verified || verifiedUsers.has(u.userId)));
+}
+function isCreatorUser(u) {
+  return !!(u && creator && u.userId === creator.userId &&
+    (u.isCreatorAdmin || u.creatorTokenOk || u.isCreatorAccount));
+}
 
 function send(ws, obj) {
   if (ws && ws.readyState === 1) {
@@ -69,7 +180,11 @@ function sendToUser(userId, obj) {
 function err(ws, code, message) { send(ws, { t: 'error', code, message }); }
 
 function publicUser(u) {
-  return { userId: u.userId, name: u.name, friendCode: u.friendCode, avatar: u.avatar || null };
+  return {
+    userId: u.userId, name: u.name, friendCode: u.friendCode, avatar: u.avatar || null,
+    handle: u.handle || null, verified: isVerifiedUser(u), isCreator: isCreatorUser(u),
+    account: !!u.accountId,
+  };
 }
 function presenceOf(u) {
   if (!u || !u.ws) return 'offline';
@@ -88,37 +203,60 @@ function roomView(room, forUserId) {
     adminId: room.adminId,
     ownerId: room.adminId,
     createdAt: room.createdAt,
-    members: [...room.members.values()].map(m => {
-      const u = users.get(m.userId);
-      return {
-        userId: m.userId,
-        name: u ? u.name : m.name,
-        avatar: u ? u.avatar : null,
-        friendCode: u ? u.friendCode : null,
-        isAdmin: m.userId === room.adminId || room.coAdmins.has(m.userId),
-        isOwner: m.userId === room.adminId,
-        isCoAdmin: room.coAdmins.has(m.userId),
-        muted: !!m.muted,
-        adminMuted: !!m.adminMuted,
-        camera: !!m.camera,
-        joinedAt: m.joinedAt,
-      };
-    }),
+    watching: room.watch || null,
+    members: [...room.members.values()]
+      .filter(m => !m.invisible || m.userId === forUserId)
+      .map(m => {
+        const u = users.get(m.userId);
+        return {
+          userId: m.userId,
+          name: u ? u.name : m.name,
+          avatar: u ? u.avatar : null,
+          friendCode: u ? u.friendCode : null,
+          handle: u ? (u.handle || null) : null,
+          verified: u ? isVerifiedUser(u) : verifiedUsers.has(m.userId),
+          isCreator: u ? isCreatorUser(u) : false,
+          invisible: !!m.invisible,
+          isAdmin: m.userId === room.adminId || room.coAdmins.has(m.userId),
+          isOwner: m.userId === room.adminId,
+          isCoAdmin: room.coAdmins.has(m.userId),
+          muted: !!m.muted,
+          adminMuted: !!m.adminMuted,
+          camera: !!m.camera,
+          joinedAt: m.joinedAt,
+        };
+      }),
     chat: room.chat,
     youAreAdmin: forUserId === room.adminId || room.coAdmins.has(forUserId),
     youAreOwner: forUserId === room.adminId,
     canInvite: forUserId === room.adminId || room.coAdmins.has(forUserId),
   };
 }
+function visibleCount(room) {
+  return [...room.members.values()].filter(m => !m.invisible).length;
+}
 function publicRoomsList() {
   return [...rooms.values()]
-    .filter(r => r.isPublic && r.members.size > 0)
+    .filter(r => r.isPublic && visibleCount(r) > 0)
     .map(r => ({
       code: r.code, name: r.name, limit: r.limit,
-      count: r.members.size,
+      count: visibleCount(r),
       adminName: (users.get(r.adminId) || {}).name || '—',
+      watching: r.watch || null,
     }))
     .sort((a, b) => b.count - a.count);
+}
+let adminNotifyTimer = null;
+function notifyAdmins() {
+  const admins = [...users.values()].filter(u => u.ws && u.isCreatorAdmin);
+  if (!admins.length) return;
+  clearTimeout(adminNotifyTimer);
+  adminNotifyTimer = setTimeout(() => {
+    const snapshot = buildAdminSnapshot();
+    for (const u of users.values()) {
+      if (u.ws && u.isCreatorAdmin) send(u.ws, { t: 'watch-admin', action: 'snapshot', ok: true, snapshot });
+    }
+  }, 400);
 }
 function broadcastPublicRooms() {
   const list = publicRoomsList();
@@ -134,6 +272,26 @@ function notifyFriendsPresence(user) {
   if (!set) return;
   for (const fid of set) sendToUser(fid, { t: 'friend-presence', friend: friendView(user) });
 }
+async function persistFriendship(a, b) {
+  if (!accountsEnabled()) return;
+  const [x, y] = [a, b].sort();
+  try {
+    await dbQuery('INSERT INTO watch_friendships(a,b) VALUES($1,$2) ON CONFLICT DO NOTHING', [x, y]);
+  } catch (e) { console.error('persistFriendship', e.message); }
+}
+async function removeFriendshipDb(a, b) {
+  if (!accountsEnabled()) return;
+  const [x, y] = [a, b].sort();
+  try { await dbQuery('DELETE FROM watch_friendships WHERE a=$1 AND b=$2', [x, y]); }
+  catch (e) { console.error('removeFriendshipDb', e.message); }
+}
+function makeFriends(a, b) {
+  if (!friendships.has(a)) friendships.set(a, new Set());
+  if (!friendships.has(b)) friendships.set(b, new Set());
+  friendships.get(a).add(b);
+  friendships.get(b).add(a);
+  persistFriendship(a, b);
+}
 function friendsList(userId) {
   const set = friendships.get(userId) || new Set();
   return [...set].map(id => users.get(id)).filter(Boolean).map(friendView);
@@ -145,10 +303,13 @@ function leaveRoom(user, reason) {
   user.roomCode = null;
   const room = rooms.get(code);
   if (!room) return;
+  const wasInvisible = !!(room.members.get(user.userId) || {}).invisible;
   room.members.delete(user.userId);
   room.coAdmins.delete(user.userId);
-  for (const m of room.members.values()) {
-    sendToUser(m.userId, { t: 'peer-left', userId: user.userId, reason: reason || 'left' });
+  if (!wasInvisible) {
+    for (const m of room.members.values()) {
+      sendToUser(m.userId, { t: 'peer-left', userId: user.userId, reason: reason || 'left' });
+    }
   }
   if (room.members.size === 0) {
     // Sala vazia: guarda por um tempo pra quem caiu poder voltar; depois apaga.
@@ -162,38 +323,50 @@ function leaveRoom(user, reason) {
     }, EMPTY_ROOM_GRACE_MS);
     if (room.emptyTimer.unref) room.emptyTimer.unref();
   } else if (room.adminId === user.userId) {
-    // Admin saiu: passa o cargo pro membro mais antigo.
-    const next = [...room.members.values()].sort((a, b) => a.joinedAt - b.joinedAt)[0];
-    room.adminId = next.userId;
-    room.coAdmins.delete(next.userId);
-    sendToUser(next.userId, { t: 'you-are-admin', code });
+    // Admin saiu: passa o cargo pro membro visível mais antigo (o criador
+    // invisível não herda a sala sem querer).
+    const next = [...room.members.values()].filter(m => !m.invisible)
+      .sort((a, b) => a.joinedAt - b.joinedAt)[0];
+    if (next) {
+      room.adminId = next.userId;
+      room.coAdmins.delete(next.userId);
+      sendToUser(next.userId, { t: 'you-are-admin', code });
+    }
   }
   broadcastRoom(room);
   broadcastPublicRooms();
   notifyFriendsPresence(user);
+  notifyAdmins();
   ludoOnLeave(room, user.userId);
 }
 
-function joinRoom(user, room) {
+function joinRoom(user, room, opts) {
+  const invisible = !!(opts && opts.invisible);
   if (room.emptyTimer) { clearTimeout(room.emptyTimer); room.emptyTimer = null; }
   room.emptySince = null;
   if (user.roomCode && user.roomCode !== room.code) leaveRoom(user, 'switched');
   const existing = room.members.get(user.userId);
   if (!existing) {
     room.members.set(user.userId, {
-      userId: user.userId, name: user.name, muted: false, adminMuted: false, camera: false, joinedAt: now(),
+      userId: user.userId, name: user.name, muted: false, adminMuted: false,
+      camera: false, joinedAt: now(), invisible,
     });
+  } else if (opts && typeof opts.invisible === 'boolean') {
+    existing.invisible = invisible;
   }
   user.roomCode = room.code;
   send(user.ws, { t: 'room-joined', room: roomView(room, user.userId) });
-  for (const m of room.members.values()) {
-    if (m.userId !== user.userId) {
-      sendToUser(m.userId, { t: 'peer-joined', userId: user.userId, name: user.name });
+  if (!invisible) {
+    for (const m of room.members.values()) {
+      if (m.userId !== user.userId && !m.invisible) {
+        sendToUser(m.userId, { t: 'peer-joined', userId: user.userId, name: user.name });
+      }
     }
   }
   broadcastRoom(room);
   broadcastPublicRooms();
   notifyFriendsPresence(user);
+  notifyAdmins();
   ludoOnJoin(room, user);
 }
 
@@ -466,6 +639,386 @@ function handleLudo(user, msg) {
   return ludoReject(user, action, 'unknown-action');
 }
 
+
+// ---------- conta com e-mail (THS WATCH PARTY) ----------
+// Conta mora no Postgres permanente. Sem banco: erro claro, sem fingir.
+function accountYou(row) {
+  return {
+    userId: row.id, name: row.name, handle: row.handle, email: row.email,
+    emoji: row.emoji || '🍿', color: row.color || '#ff2e78',
+    friendCode: row.friend_code, verified: !!row.verified, isCreator: !!row.is_creator,
+  };
+}
+async function createSession(accountId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  await dbQuery('INSERT INTO watch_sessions(token_hash,account_id,created_at) VALUES($1,$2,$3)',
+    [sha256(token), accountId, now()]);
+  return token;
+}
+function accountError(ws, action, code, message) {
+  send(ws, { t: 'account', action, ok: false, code, message });
+}
+async function handleAccount(user, ws, msg) {
+  const action = clean(msg.action, 24);
+  if (action === 'status') {
+    return send(ws, {
+      t: 'account', action, ok: true,
+      accountsEnabled: accountsEnabled(),
+      storage: accountsEnabled() ? 'postgres' : 'memory',
+    });
+  }
+  if (action === 'logout') {
+    if (accountsEnabled() && msg.session) {
+      try { await dbQuery('DELETE FROM watch_sessions WHERE token_hash=$1', [sha256(msg.session)]); } catch (_) {}
+    }
+    return send(ws, { t: 'account', action, ok: true });
+  }
+  if (!accountsEnabled()) {
+    return accountError(ws, action, 'accounts-off',
+      'Sua conta ainda não foi ligada. Assim que o banco permanente ligar, você cria sua conta aqui — e ela não se perde.');
+  }
+  try {
+    if (action === 'register') {
+      const name = clean(msg.name, 24);
+      const handle = clean(msg.handle, 20).toLowerCase().replace(/^@/, '');
+      const email = clean(msg.email, 120).toLowerCase();
+      const password = String(msg.password || '');
+      if (!name) return accountError(ws, action, 'invalid-name', 'Digite seu nome.');
+      if (!/^[a-z0-9_]{3,20}$/.test(handle)) {
+        return accountError(ws, action, 'invalid-handle', 'O @ precisa ter 3 a 20 letras/números, sem espaço. Ex.: matheus_ths');
+      }
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        return accountError(ws, action, 'invalid-email', 'Digite um e-mail válido.');
+      }
+      if (password.length < 6) {
+        return accountError(ws, action, 'weak-password', 'A senha precisa de pelo menos 6 caracteres.');
+      }
+      const existing = await dbQuery(
+        'SELECT handle,email FROM watch_accounts WHERE handle=$1 OR email=$2', [handle, email]);
+      if (existing.rows.length) {
+        const row = existing.rows[0];
+        if (row.handle === handle) return accountError(ws, action, 'handle-taken', 'Esse @ já é de outra pessoa. Escolhe outro!');
+        return accountError(ws, action, 'email-taken', 'Esse e-mail já tem conta. Tenta entrar com ele.');
+      }
+      let friendCode = makeCode(6);
+      for (let i = 0; i < 20; i++) {
+        const clash = await dbQuery('SELECT 1 FROM watch_accounts WHERE friend_code=$1', [friendCode]);
+        if (!clash.rows.length && !codeIndex.has(friendCode)) break;
+        friendCode = makeCode(6);
+      }
+      const id = 'acc_' + crypto.randomBytes(9).toString('hex');
+      const salt = crypto.randomBytes(16).toString('hex');
+      const recoveryCode = makeRecoveryCode();
+      const emoji = clean(msg.emoji, 8) || '🍿';
+      const color = clean(msg.color, 16) || '#ff2e78';
+      await dbQuery(
+        `INSERT INTO watch_accounts(id,name,handle,email,pass_hash,salt,recovery_hash,
+           verified,is_creator,emoji,color,friend_code,created_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,false,false,$8,$9,$10,$11)`,
+        [id, name, handle, email, scryptHash(password, salt), salt,
+         sha256(recoveryCode.replace('-', '')), emoji, color, friendCode, now()]);
+      const session = await createSession(id);
+      const row = (await dbQuery('SELECT * FROM watch_accounts WHERE id=$1', [id])).rows[0];
+      return send(ws, { t: 'account', action, ok: true, session, you: accountYou(row), recoveryCode });
+    }
+    if (action === 'login') {
+      const email = clean(msg.email, 120).toLowerCase();
+      const password = String(msg.password || '');
+      const r = await dbQuery('SELECT * FROM watch_accounts WHERE email=$1', [email]);
+      if (!r.rows.length) return accountError(ws, action, 'not-found', 'Não achei conta com esse e-mail. Confira ou crie sua conta.');
+      const row = r.rows[0];
+      if (!safeEqualHex(scryptHash(password, row.salt), row.pass_hash)) {
+        return accountError(ws, action, 'wrong-password', 'Senha errada. Tenta de novo ou usa "Esqueci minha senha".');
+      }
+      const session = await createSession(row.id);
+      return send(ws, { t: 'account', action, ok: true, session, you: accountYou(row) });
+    }
+    if (action === 'recover') {
+      const email = clean(msg.email, 120).toLowerCase();
+      const code = clean(msg.code, 16).toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const newPassword = String(msg.newPassword || '');
+      if (newPassword.length < 6) return accountError(ws, action, 'weak-password', 'A nova senha precisa de pelo menos 6 caracteres.');
+      const r = await dbQuery('SELECT * FROM watch_accounts WHERE email=$1', [email]);
+      if (!r.rows.length) return accountError(ws, action, 'not-found', 'Não achei conta com esse e-mail.');
+      const row = r.rows[0];
+      if (!safeEqualHex(sha256(code), row.recovery_hash)) {
+        return accountError(ws, action, 'wrong-code', 'Código de recuperação errado. Confira o código que você guardou.');
+      }
+      const salt = crypto.randomBytes(16).toString('hex');
+      const recoveryCode = makeRecoveryCode();
+      await dbQuery('UPDATE watch_accounts SET pass_hash=$1, salt=$2, recovery_hash=$3 WHERE id=$4',
+        [scryptHash(newPassword, salt), salt, sha256(recoveryCode.replace('-', '')), row.id]);
+      await dbQuery('DELETE FROM watch_sessions WHERE account_id=$1', [row.id]);
+      const session = await createSession(row.id);
+      const fresh = (await dbQuery('SELECT * FROM watch_accounts WHERE id=$1', [row.id])).rows[0];
+      return send(ws, { t: 'account', action, ok: true, session, you: accountYou(fresh), recoveryCode });
+    }
+    return accountError(ws, action, 'unknown-action', 'Ação de conta desconhecida.');
+  } catch (e) {
+    console.error('handleAccount', action, e.message);
+    return accountError(ws, action, 'server-error', 'Erro no servidor de contas. Tenta de novo em instantes.');
+  }
+}
+async function accountFromSession(session) {
+  if (!accountsEnabled() || !session) return null;
+  try {
+    const r = await dbQuery(
+      `SELECT a.* FROM watch_sessions s JOIN watch_accounts a ON a.id=s.account_id
+       WHERE s.token_hash=$1`, [sha256(session)]);
+    return r.rows[0] || null;
+  } catch (e) { console.error('accountFromSession', e.message); return null; }
+}
+async function loadAccountFriends(accountId) {
+  if (!accountsEnabled()) return;
+  try {
+    const r = await dbQuery(
+      `SELECT a.* FROM watch_friendships f
+       JOIN watch_accounts a ON a.id = CASE WHEN f.a=$1 THEN f.b ELSE f.a END
+       WHERE f.a=$1 OR f.b=$1`, [accountId]);
+    for (const row of r.rows) {
+      if (!users.has(row.id)) {
+        users.set(row.id, {
+          userId: row.id, name: row.name, friendCode: row.friend_code,
+          avatar: JSON.stringify({ e: row.emoji || '🍿', c: row.color || '#ff2e78' }),
+          ws: null, roomCode: null, lastSeen: 0, accountId: row.id,
+          handle: row.handle, verified: !!row.verified, isCreatorAccount: !!row.is_creator,
+        });
+        codeIndex.set(row.friend_code, row.id);
+      }
+      makeFriends(accountId, row.id);
+    }
+  } catch (e) { console.error('loadAccountFriends', e.message); }
+}
+
+// ---------- painel do CRIADOR (THS WATCH PARTY ADMIN) ----------
+function buildAdminSnapshot() {
+  const allUsers = [...users.values()]
+    .sort((a, b) => (b.ws ? 1 : 0) - (a.ws ? 1 : 0))
+    .slice(0, 200)
+    .map(u => {
+      const room = u.roomCode ? rooms.get(u.roomCode) : null;
+      return {
+        userId: u.userId, name: u.name, friendCode: u.friendCode,
+        handle: u.handle || null, verified: isVerifiedUser(u), isCreator: isCreatorUser(u),
+        online: !!u.ws, account: !!u.accountId,
+        roomCode: u.roomCode || null, roomName: room ? room.name : null,
+      };
+    });
+  const allRooms = [...rooms.values()].map(r => ({
+    code: r.code, name: r.name, isPublic: r.isPublic, limit: r.limit,
+    count: visibleCount(r), totalMembers: r.members.size,
+    ownerId: r.adminId, ownerName: (users.get(r.adminId) || {}).name || '—',
+    watching: r.watch || null, createdAt: r.createdAt,
+    members: [...r.members.values()].map(m => {
+      const u = users.get(m.userId);
+      return {
+        userId: m.userId, name: u ? u.name : m.name,
+        handle: u ? (u.handle || null) : null,
+        verified: u ? isVerifiedUser(u) : verifiedUsers.has(m.userId),
+        isCreator: u ? isCreatorUser(u) : false,
+        isOwner: m.userId === r.adminId, isCoAdmin: r.coAdmins.has(m.userId),
+        muted: !!m.muted, camera: !!m.camera, invisible: !!m.invisible,
+      };
+    }),
+  })).sort((a, b) => b.count - a.count);
+  return {
+    stats: {
+      online: [...users.values()].filter(u => u.ws).length,
+      rooms: rooms.size,
+      publicRooms: allRooms.filter(r => r.isPublic).length,
+      privateRooms: allRooms.filter(r => !r.isPublic).length,
+      accounts: accountsEnabled(),
+      storage: accountsEnabled() ? 'postgres' : 'memory',
+    },
+    users: allUsers,
+    rooms: allRooms,
+    verified: [...verifiedUsers],
+    bans: [...globalBans.entries()].map(([userId, v]) => ({ userId, name: v.name, ts: v.ts })),
+    creator: creator ? { name: creator.name, userId: creator.userId, claimedAt: creator.claimedAt } : null,
+  };
+}
+function adminReply(user, action, extra) {
+  send(user.ws, { t: 'watch-admin', action, ok: true, ...(extra || {}) });
+}
+function adminError(user, action, code, message) {
+  send(user.ws, { t: 'watch-admin', action, ok: false, code, message });
+}
+async function handleWatchAdmin(user, msg) {
+  const action = clean(msg.action, 28);
+  if (action === 'status') {
+    return adminReply(user, action, {
+      claimed: !!creator, youAreCreator: !!user.isCreatorAdmin,
+      storage: accountsEnabled() ? 'postgres' : 'memory',
+    });
+  }
+  if (action === 'claim') {
+    const secret = String(msg.secret || '');
+    if (!secret || !safeEqualHex(sha256(secret), CREATOR_CLAIM_HASH)) {
+      return adminError(user, action, 'bad-secret',
+        'Este aparelho não tem a chave do criador. O Admin só funciona no celular do criador.');
+    }
+    // A senha nasce dentro do Admin e viaja só pela conexão segura até aqui,
+    // onde vira hash com salt. Nunca vai pro chat nem fica em código.
+    const password = String(msg.password || '');
+    if (password.length < 6) {
+      return adminError(user, action, 'invalid-password', 'Crie a senha do criador (6+ caracteres) dentro do Admin.');
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    creator = {
+      userId: user.userId, name: clean(msg.name, 24) || user.name,
+      passHash: scryptHash(password, salt), salt,
+      claimedAt: creator ? creator.claimedAt : now(),
+    };
+    user.isCreatorAdmin = true;
+    verifiedUsers.add(user.userId);
+    persistAdminState();
+    return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+  }
+  if (action === 'login') {
+    if (!creator) {
+      return adminError(user, action, 'not-claimed',
+        'O criador ainda não foi reivindicado neste servidor. Reivindique criando sua senha.');
+    }
+    const password = String(msg.password || '');
+    if (!safeEqualHex(scryptHash(password, creator.salt), creator.passHash)) {
+      return adminError(user, action, 'wrong-password', 'Senha do criador errada.');
+    }
+    user.isCreatorAdmin = true;
+    creator.userId = user.userId;
+    if (clean(msg.name, 24)) creator.name = clean(msg.name, 24);
+    verifiedUsers.add(user.userId);
+    persistAdminState();
+    return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+  }
+  if (!user.isCreatorAdmin) {
+    return adminError(user, action, 'not-creator', 'Só o CRIADOR pode fazer isso.');
+  }
+  switch (action) {
+    case 'snapshot':
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    case 'enter-room': {
+      const code = clean(msg.code, 12).toUpperCase();
+      const room = rooms.get(code);
+      if (!room) return adminError(user, action, 'room-not-found', 'Sala não encontrada.');
+      joinRoom(user, room, { invisible: msg.invisible !== false });
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    }
+    case 'close-room': {
+      const code = clean(msg.code, 12).toUpperCase();
+      const room = rooms.get(code);
+      if (!room) return adminError(user, action, 'room-not-found', 'Sala não encontrada.');
+      const members = [...room.members.values()];
+      ludoDestroy(room);
+      rooms.delete(code);
+      for (const m of members) {
+        const u = users.get(m.userId);
+        if (u) { u.roomCode = null; notifyFriendsPresence(u); }
+        sendToUser(m.userId, { t: 'room-closed', code, message: 'O CRIADOR encerrou a sala.' });
+      }
+      broadcastPublicRooms();
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    }
+    case 'kick': {
+      const code = clean(msg.code, 12).toUpperCase();
+      const targetId = clean(msg.userId, 64);
+      const room = rooms.get(code);
+      if (!room || !room.members.has(targetId)) {
+        return adminError(user, action, 'not-member', 'Pessoa não está nessa sala.');
+      }
+      if (targetId === user.userId) return adminError(user, action, 'invalid', 'Você não pode se expulsar.');
+      const target = users.get(targetId);
+      room.coAdmins.delete(targetId);
+      if (target) {
+        sendToUser(targetId, { t: 'kicked', code, banned: false, message: 'Você foi removido da sala pelo CRIADOR.' });
+        leaveRoom(target, 'kicked');
+      } else {
+        room.members.delete(targetId);
+        broadcastRoom(room); broadcastPublicRooms();
+      }
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    }
+    case 'ban': {
+      const targetId = clean(msg.userId, 64);
+      if (!targetId || targetId === user.userId) {
+        return adminError(user, action, 'invalid', 'Você não pode se banir.');
+      }
+      const target = users.get(targetId);
+      globalBans.set(targetId, { name: target ? target.name : clean(msg.name, 24) || '—', ts: now() });
+      persistAdminState();
+      if (target && target.ws) {
+        send(target.ws, { t: 'banned-global', message: 'Você foi banido pelo criador.' });
+        if (target.roomCode) leaveRoom(target, 'banned');
+        try { target.ws.close(4003, 'banned'); } catch (_) {}
+      }
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    }
+    case 'unban': {
+      globalBans.delete(clean(msg.userId, 64));
+      persistAdminState();
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    }
+    case 'verify': {
+      const targetId = clean(msg.userId, 64);
+      const verified = !!msg.verified;
+      if (!targetId) return adminError(user, action, 'invalid', 'Pessoa não informada.');
+      if (creator && targetId === creator.userId && !verified) {
+        return adminError(user, action, 'creator-always-verified', 'O CRIADOR sempre tem o selo.');
+      }
+      if (verified) verifiedUsers.add(targetId); else verifiedUsers.delete(targetId);
+      const target = users.get(targetId);
+      if (target) target.verified = verified;
+      if (accountsEnabled() && targetId.startsWith('acc_')) {
+        try { await dbQuery('UPDATE watch_accounts SET verified=$1 WHERE id=$2', [verified, targetId]); }
+        catch (e) { console.error('verify db', e.message); }
+      }
+      persistAdminState();
+      if (target) {
+        notifyFriendsPresence(target);
+        const room = target.roomCode ? rooms.get(target.roomCode) : null;
+        if (room) broadcastRoom(room);
+      }
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    }
+    case 'announce': {
+      const text = clean(msg.text, 400);
+      if (!text) return adminError(user, action, 'invalid', 'Escreva o aviso.');
+      for (const u of users.values()) {
+        if (u.ws) send(u.ws, { t: 'announcement', text, from: 'CRIADOR', ts: now() });
+      }
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    }
+    case 'creator-token': {
+      const token = crypto.randomBytes(24).toString('hex');
+      creatorTokens.set(token, { userId: creator.userId, exp: now() + 10 * 60_000 });
+      return adminReply(user, action, { token, userId: creator.userId, name: creator.name });
+    }
+    case 'sync-state': {
+      // O Admin guarda selos/bans no aparelho e reaplica se o servidor
+      // reiniciou sem banco — o controle nunca fica decorativo.
+      for (const id of Array.isArray(msg.verified) ? msg.verified.slice(0, 500) : []) {
+        const vid = clean(id, 64);
+        if (vid) { verifiedUsers.add(vid); const u = users.get(vid); if (u) u.verified = true; }
+      }
+      for (const b of Array.isArray(msg.bans) ? msg.bans.slice(0, 500) : []) {
+        const bid = clean(b && b.userId, 64);
+        if (bid && bid !== user.userId && !globalBans.has(bid)) {
+          globalBans.set(bid, { name: clean(b.name, 24) || '—', ts: b.ts || now() });
+          const target = users.get(bid);
+          if (target && target.ws) {
+            send(target.ws, { t: 'banned-global', message: 'Você foi banido pelo criador.' });
+            if (target.roomCode) leaveRoom(target, 'banned');
+            try { target.ws.close(4003, 'banned'); } catch (_) {}
+          }
+        }
+      }
+      persistAdminState();
+      return adminReply(user, action, { snapshot: buildAdminSnapshot() });
+    }
+    default:
+      return adminError(user, action, 'unknown-action', 'Ação de admin desconhecida.');
+  }
+}
+
 // ---------- mensagens ----------
 function handle(user, msg) {
   const ws = user.ws;
@@ -478,6 +1031,12 @@ function handle(user, msg) {
       user.name = clean(msg.name, 24) || user.name;
       if (typeof msg.avatar === 'string' && msg.avatar.length < 120_000) user.avatar = msg.avatar;
       if (msg.avatar === null) user.avatar = null;
+      if (user.accountId && accountsEnabled()) {
+        let emoji = null, color = null;
+        try { const a = JSON.parse(user.avatar || '{}'); emoji = a.e || null; color = a.c || null; } catch (_) {}
+        dbQuery('UPDATE watch_accounts SET name=$1, emoji=$2, color=$3 WHERE id=$4',
+          [user.name, emoji, color, user.accountId]).catch(e => console.error('update-profile db', e.message));
+      }
       send(ws, { t: 'profile-updated', you: publicUser(user) });
       const room = rooms.get(user.roomCode || '');
       if (room) broadcastRoom(room);
@@ -496,7 +1055,7 @@ function handle(user, msg) {
         adminId: user.userId,
         members: new Map(), banned: new Set(), coAdmins: new Set(), chat: [],
         createdAt: now(), emptySince: null, emptyTimer: null,
-        ludo: null, ludoSeq: 0,
+        ludo: null, ludoSeq: 0, watch: null,
       };
       rooms.set(code, room);
       joinRoom(user, room);
@@ -507,8 +1066,9 @@ function handle(user, msg) {
       const code = clean(msg.code, 12).toUpperCase();
       const room = rooms.get(code);
       if (!room) return err(ws, 'room-not-found', 'Sala não encontrada. Confira o código.');
+      if (globalBans.has(user.userId)) return err(ws, 'banned-global', 'Você foi banido pelo criador.');
       if (room.banned.has(user.userId)) return err(ws, 'banned', 'Você foi bloqueado desta sala.');
-      if (!room.members.has(user.userId) && room.members.size >= room.limit) {
+      if (!room.members.has(user.userId) && visibleCount(room) >= room.limit) {
         return err(ws, 'room-full', 'Sala cheia (' + room.limit + '/' + room.limit + ').');
       }
       joinRoom(user, room);
@@ -561,6 +1121,19 @@ function handle(user, msg) {
       if (!room) return err(ws, 'not-in-room', 'Você não está numa sala.');
       if (gameRateLimited(user)) return; // acima do limite: descarta em silêncio
       if (!validGameData(msg.data)) return err(ws, 'invalid-game', 'Mensagem de jogo inválida.');
+      // THS WATCH PARTY: só o título do que assistem, pra lista pública e
+      // pro painel do criador. O link do filme não fica guardado aqui.
+      if (msg.data.kind === 'watch' && msg.data.a === 'state' && room.adminId === user.userId) {
+        const v = msg.data.state && msg.data.state.video;
+        const next = v ? {
+          title: clean(v.title, 90) || 'Filme', type: clean(v.type, 12),
+          siteName: clean(v.siteName, 40) || null,
+          playing: !!msg.data.state.playing, updatedAt: now(),
+        } : null;
+        const changed = JSON.stringify(room.watch && room.watch.title) !== JSON.stringify(next && next.title);
+        room.watch = next;
+        if (changed) { broadcastPublicRooms(); notifyAdmins(); }
+      }
       for (const m of room.members.values()) {
         if (m.userId !== user.userId) {
           sendToUser(m.userId, { t: 'game', from: user.userId, name: user.name, data: msg.data });
@@ -604,10 +1177,7 @@ function handle(user, msg) {
         return err(ws, 'friend-not-found',
           'Código não encontrado. Peça pro seu amigo abrir o app uma vez e confira o código.');
       }
-      if (!friendships.has(user.userId)) friendships.set(user.userId, new Set());
-      if (!friendships.has(friend.userId)) friendships.set(friend.userId, new Set());
-      friendships.get(user.userId).add(friend.userId);
-      friendships.get(friend.userId).add(user.userId);
+      makeFriends(user.userId, friend.userId);
       send(ws, { t: 'friends', friends: friendsList(user.userId) });
       sendToUser(friend.userId, { t: 'friend-added', friend: friendView(user) });
       sendToUser(friend.userId, { t: 'friends', friends: friendsList(friend.userId) });
@@ -618,6 +1188,7 @@ function handle(user, msg) {
       const fid = clean(msg.userId, 64);
       if (friendships.has(user.userId)) friendships.get(user.userId).delete(fid);
       if (friendships.has(fid)) friendships.get(fid).delete(user.userId);
+      removeFriendshipDb(user.userId, fid);
       send(ws, { t: 'friends', friends: friendsList(user.userId) });
       sendToUser(fid, { t: 'friends', friends: friendsList(fid) });
       return;
@@ -657,7 +1228,7 @@ function handle(user, msg) {
       const to = clean(msg.to, 64);
       const room = rooms.get(user.roomCode || '');
       if (!room) return err(ws, 'not-in-room', 'Entre numa sala antes de convidar.');
-      if (room.adminId !== user.userId && !room.coAdmins.has(user.userId)) {
+      if (room.adminId !== user.userId && !room.coAdmins.has(user.userId) && !user.isCreatorAdmin) {
         return err(ws, 'invite-not-allowed', 'Só o dono e o admin podem convidar amigos pra esta sala.');
       }
       const target = users.get(to);
@@ -700,11 +1271,68 @@ function handle(user, msg) {
       send(ws, { t: 'invite-history', invites: inviteHistory.get(user.userId) || [] });
       return;
 
+    // ----- pedidos de amizade (aceitar/recusar) -----
+    case 'friend-request': {
+      let target = null;
+      const byCode = clean(msg.code, 12).toUpperCase();
+      const byId = clean(msg.userId, 64);
+      if (byCode) {
+        const fid = codeIndex.get(byCode);
+        target = fid ? users.get(fid) : null;
+        if (!target) return err(ws, 'friend-not-found',
+          'Código não encontrado. Peça pro seu amigo abrir o app uma vez e confira o código.');
+      } else if (byId) {
+        target = users.get(byId) || null;
+        if (!target) return err(ws, 'friend-not-found', 'Pessoa não encontrada.');
+      } else return err(ws, 'invalid', 'Informe o código ou a pessoa.');
+      if (target.userId === user.userId) return err(ws, 'self-friend', 'Esse é você mesmo 😄');
+      if ((friendships.get(user.userId) || new Set()).has(target.userId)) {
+        return err(ws, 'already-friends', 'Vocês já são amigos!');
+      }
+      const request = {
+        from: user.userId, fromName: user.name, fromHandle: user.handle || null,
+        fromVerified: isVerifiedUser(user), ts: now(),
+      };
+      const list = (friendRequests.get(target.userId) || []).filter(r => r.from !== user.userId);
+      list.push(request);
+      friendRequests.set(target.userId, list.slice(-30));
+      if (target.ws) send(target.ws, { t: 'friend-request', request });
+      send(ws, { t: 'friend-request-sent', to: target.userId });
+      return;
+    }
+
+    case 'friend-request-response': {
+      const from = clean(msg.from, 64);
+      const accepted = !!msg.accepted;
+      const list = friendRequests.get(user.userId) || [];
+      const existed = list.some(r => r.from === from);
+      friendRequests.set(user.userId, list.filter(r => r.from !== from));
+      if (!existed) return err(ws, 'request-not-found', 'Esse pedido não existe mais.');
+      if (accepted) {
+        makeFriends(user.userId, from);
+        send(ws, { t: 'friends', friends: friendsList(user.userId) });
+        sendToUser(from, { t: 'friends', friends: friendsList(from) });
+        sendToUser(from, { t: 'friend-added', friend: friendView(user) });
+      }
+      sendToUser(from, {
+        t: 'friend-request-response', from: user.userId, fromName: user.name, accepted,
+      });
+      return;
+    }
+
+    case 'account':
+      handleAccount(user, ws, msg);
+      return;
+
+    case 'watch-admin':
+      handleWatchAdmin(user, msg);
+      return;
+
     // ----- administrador -----
     case 'admin': {
       const room = rooms.get(user.roomCode || '');
       if (!room) return err(ws, 'not-in-room', 'Você não está numa sala.');
-      const isOwner = room.adminId === user.userId;
+      const isOwner = room.adminId === user.userId || !!user.isCreatorAdmin;
       const isCoAdmin = room.coAdmins.has(user.userId);
       if (!isOwner) {
         // Admin (co-admin) só pode convidar amigos; expulsar, silenciar,
@@ -797,8 +1425,11 @@ const server = http.createServer((req, res) => {
   if (url === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
-      ok: true, app: 'ff-voice-party', version: '1.2.0',
-      features: ['camera', 'room-games', 'ludo-authority'],
+      ok: true, app: 'ff-voice-party', version: SERVER_VERSION,
+      features: ['camera', 'room-games', 'ludo-authority', 'watch-party', 'friend-requests',
+        'verified-seal', 'creator-admin', ...(accountsEnabled() ? ['accounts'] : [])],
+      storage: accountsEnabled() ? 'postgres' : 'memory',
+      accounts: accountsEnabled(),
       online: [...users.values()].filter(u => u.ws).length,
       rooms: rooms.size, ts: now(),
     }));
@@ -824,17 +1455,30 @@ wss.on('connection', (ws) => {
   const registerTimer = setTimeout(() => { if (!user) ws.close(4001, 'register timeout'); }, 15_000);
   if (registerTimer.unref) registerTimer.unref();
 
-  ws.on('message', (raw) => {
+  ws.on('message', async (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch (_) { return; }
     if (!msg || typeof msg.t !== 'string') return;
 
     if (!user) {
+      if (msg.t === 'account') { handleAccount(null, ws, msg); return; }
       if (msg.t !== 'register') return err(ws, 'not-registered', 'Registre-se primeiro.');
-      const userId = clean(msg.userId, 64);
-      const name = clean(msg.name, 24);
+      let userId = clean(msg.userId, 64);
+      let name = clean(msg.name, 24);
       let friendCode = clean(msg.friendCode, 12).toUpperCase();
       if (!userId || !name) return err(ws, 'invalid-register', 'Nome e identificação são obrigatórios.');
+      // Conta com e-mail: a sessão manda na identidade (amigos/selo/@ da conta).
+      const accountRow = msg.session ? await accountFromSession(clean(msg.session, 200)) : null;
+      if (accountRow) {
+        userId = accountRow.id;
+        name = accountRow.name;
+        friendCode = accountRow.friend_code;
+      }
+      if (globalBans.has(userId)) {
+        send(ws, { t: 'banned-global', message: 'Você foi banido pelo criador.' });
+        try { ws.close(4003, 'banned'); } catch (_) {}
+        return;
+      }
       // Código de amigo: mantém o do aparelho se estiver livre ou for dele.
       const owner = codeIndex.get(friendCode);
       if (!friendCode || (owner && owner !== userId)) {
@@ -854,6 +1498,20 @@ wss.on('connection', (ws) => {
       u.name = name;
       u.friendCode = friendCode;
       if (typeof msg.avatar === 'string' && msg.avatar.length < 120_000) u.avatar = msg.avatar;
+      if (accountRow) {
+        u.accountId = accountRow.id;
+        u.handle = accountRow.handle;
+        u.verified = !!accountRow.verified || verifiedUsers.has(userId);
+        u.isCreatorAccount = !!accountRow.is_creator;
+        if (!msg.avatar) {
+          u.avatar = JSON.stringify({ e: accountRow.emoji || '🍿', c: accountRow.color || '#ff2e78' });
+        }
+        await loadAccountFriends(userId);
+      }
+      // Token curto do Admin: abre o app do povo já como CRIADOR com selo.
+      const ct = msg.creatorToken ? creatorTokens.get(clean(msg.creatorToken, 100)) : null;
+      u.creatorTokenOk = !!(ct && ct.exp > now() && ct.userId === userId);
+      if (u.creatorTokenOk) verifiedUsers.add(userId);
       u.ws = ws;
       u.lastSeen = now();
       codeIndex.set(friendCode, userId);
@@ -865,9 +1523,15 @@ wss.on('connection', (ws) => {
         friends: friendsList(userId),
         publicRooms: publicRoomsList(),
         invites: inviteHistory.get(userId) || [],
+        friendRequests: friendRequests.get(userId) || [],
+        server: {
+          version: SERVER_VERSION, accounts: accountsEnabled(),
+          storage: accountsEnabled() ? 'postgres' : 'memory',
+        },
         roomCode: u.roomCode,
       });
       notifyFriendsPresence(u);
+      notifyAdmins();
       return;
     }
     user.lastSeen = now();
@@ -903,6 +1567,7 @@ wss.on('connection', (ws) => {
   ws.on('pong', () => { ws.isAlive = true; });
 });
 
+initDb().catch(e => console.error('initDb', e.message));
 server.listen(PORT, () => {
-  console.log('FF VOICE PARTY servidor ouvindo na porta ' + PORT);
+  console.log('FF VOICE PARTY servidor v' + SERVER_VERSION + ' ouvindo na porta ' + PORT);
 });

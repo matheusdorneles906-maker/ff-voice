@@ -20,3 +20,7 @@ services:
         value: production
       - key: NODE_VERSION
         value: "22"
+      # Banco permanente das contas (Neon Postgres). Cole a connection
+      # string só aqui no painel do Render, nunca no chat/código.
+      - key: DATABASE_URL
+        sync: false
