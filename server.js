@@ -22,7 +22,7 @@ const { WebSocketServer } = require('ws');
 const LudoEngine = require('./ludo-engine');
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = '1.3.1';
+const SERVER_VERSION = '1.4.0';
 // Reivindicação do CRIADOR: só o app Admin (que só o criador tem) carrega o
 // segredo; aqui fica só o SHA-256 dele. A senha do criador ele cria dentro
 // do Admin e nunca passa pelo chat nem fica em código.
@@ -248,7 +248,7 @@ function roomView(room, forUserId) {
 function visibleCount(room) {
   return [...room.members.values()].filter(m => !m.invisible).length;
 }
-function publicRoomsList() {
+function publicRoomsList(forUserId) {
   return [...rooms.values()]
     .filter(r => r.isPublic && visibleCount(r) > 0)
     .map(r => ({
@@ -256,6 +256,32 @@ function publicRoomsList() {
       count: visibleCount(r),
       adminName: (users.get(r.adminId) || {}).name || '—',
       watching: r.watch || null,
+      // v1.4.0 (THS WATCH PARTY): miniatura real quando houver (YouTube)
+      // e fileira de participantes visíveis pro cartão público.
+      // Sem userId/friendCode aqui: só o que o cartão mostra.
+      thumbnail: (r.watch && r.watch.thumb) || null,
+      members: [...r.members.values()]
+        .filter(m => !m.invisible)
+        // Ocultar presença: quem ligou não aparece no cartão pra não-amigos
+        // (a contagem continua real; amigos e a própria pessoa veem).
+        .filter(m => {
+          const u = users.get(m.userId);
+          if (!u || !u.prefs || !u.prefs.hidePresence) return true;
+          if (m.userId === forUserId) return true;
+          const set = friendships.get(forUserId || '');
+          return !!(set && set.has(m.userId));
+        })
+        .sort((a, b) => (b.userId === r.adminId) - (a.userId === r.adminId) || a.joinedAt - b.joinedAt)
+        .map(m => {
+          const u = users.get(m.userId);
+          return {
+            name: u ? u.name : m.name,
+            avatar: u ? u.avatar : null,
+            verified: u ? isVerifiedUser(u) : verifiedUsers.has(m.userId),
+            isCreator: u ? isCreatorUser(u) : false,
+            isOwner: m.userId === r.adminId,
+          };
+        }),
     }))
     .sort((a, b) => b.count - a.count);
 }
@@ -272,8 +298,7 @@ function notifyAdmins() {
   }, 400);
 }
 function broadcastPublicRooms() {
-  const list = publicRoomsList();
-  for (const u of users.values()) if (u.ws) send(u.ws, { t: 'public-rooms', rooms: list });
+  for (const u of users.values()) if (u.ws) send(u.ws, { t: 'public-rooms', rooms: publicRoomsList(u.userId) });
 }
 function broadcastRoom(room) {
   for (const m of room.members.values()) {
@@ -660,6 +685,7 @@ function accountYou(row) {
     userId: row.id, name: row.name, handle: row.handle, email: row.email,
     emoji: row.emoji || '🍿', color: row.color || '#ff2e78',
     friendCode: row.friend_code, verified: !!row.verified, isCreator: !!row.is_creator,
+    google: !!row.google_sub,
   };
 }
 async function createSession(accountId) {
@@ -830,6 +856,37 @@ async function handleAccount(user, ws, msg) {
       const session = await createSession(id);
       const row = (await dbQuery('SELECT * FROM watch_accounts WHERE id=$1', [id])).rows[0];
       return send(ws, { t: 'account', action, ok: true, session, you: accountYou(row), recoveryCode, viaGoogle: true });
+    }
+    if (action === 'delete') {
+      // Excluir conta de verdade: sessão válida + confirmação digitada no
+      // app; conta com senha confirma a senha, conta só-Google confirma
+      // pela sessão. CRIADOR não se exclui por aqui (proteção da conta dele).
+      const row = await accountFromSession(clean(msg.session, 200));
+      if (!row) return accountError(ws, action, 'not-logged', 'Entre na sua conta pra excluir.');
+      if (row.is_creator) return accountError(ws, action, 'creator-protected',
+        'A conta do CRIADOR não pode ser excluída por aqui.');
+      if (clean(msg.confirm, 20).toUpperCase() !== 'EXCLUIR') {
+        return accountError(ws, action, 'confirm-needed', 'Digite EXCLUIR pra confirmar.');
+      }
+      if (!row.google_sub) {
+        const password = String(msg.password || '');
+        if (!password || !safeEqualHex(scryptHash(password, row.salt), row.pass_hash)) {
+          return accountError(ws, action, 'bad-password', 'Senha errada. Conta não excluída.');
+        }
+      }
+      await dbQuery('DELETE FROM watch_sessions WHERE account_id=$1', [row.id]);
+      await dbQuery('DELETE FROM watch_friendships WHERE a=$1 OR b=$1', [row.id]);
+      await dbQuery('DELETE FROM watch_accounts WHERE id=$1', [row.id]);
+      verifiedUsers.delete(row.id);
+      const fset = friendships.get(row.id);
+      if (fset) { for (const fid of fset) { const s = friendships.get(fid); if (s) s.delete(row.id); } friendships.delete(row.id); }
+      if (row.friend_code) codeIndex.delete(row.friend_code);
+      const u = users.get(row.id);
+      if (u) {
+        u.accountId = null; u.handle = null; u.verified = false; u.isCreatorAccount = false;
+        if (!u.ws) users.delete(row.id);
+      }
+      return send(ws, { t: 'account', action, ok: true, deleted: true });
     }
     return accountError(ws, action, 'unknown-action', 'Ação de conta desconhecida.');
   } catch (e) {
@@ -1192,8 +1249,20 @@ function handle(user, msg) {
       return;
 
     case 'list-public-rooms':
-      send(ws, { t: 'public-rooms', rooms: publicRoomsList() });
+      send(ws, { t: 'public-rooms', rooms: publicRoomsList(user.userId) });
       return;
+
+    case 'set-prefs': {
+      // Preferências impostas no servidor (v1.4.0): restringir convites
+      // (só amigos convidam) e ocultar presença pra não-amigos.
+      user.prefs = {
+        restrictInvites: !!(msg.prefs && msg.prefs.restrictInvites),
+        hidePresence: !!(msg.prefs && msg.prefs.hidePresence),
+      };
+      send(ws, { t: 'prefs', prefs: user.prefs });
+      broadcastPublicRooms();
+      return;
+    }
 
     case 'room-chat': {
       const room = rooms.get(user.roomCode || '');
@@ -1236,12 +1305,18 @@ function handle(user, msg) {
       // pro painel do criador. O link do filme não fica guardado aqui.
       if (msg.data.kind === 'watch' && msg.data.a === 'state' && room.adminId === user.userId) {
         const v = msg.data.state && msg.data.state.video;
+        // Miniatura real só do YouTube, derivada aqui do id do vídeo
+        // (nunca URL de imagem vinda do cliente). Outros sites: null,
+        // e o app mostra a arte do site — sem imagem inventada.
+        const ytId = v && typeof v.ytId === 'string' && /^[A-Za-z0-9_-]{6,20}$/.test(v.ytId) ? v.ytId : null;
         const next = v ? {
           title: clean(v.title, 90) || 'Filme', type: clean(v.type, 12),
           siteName: clean(v.siteName, 40) || null,
+          thumb: ytId ? 'https://i.ytimg.com/vi/' + ytId + '/hqdefault.jpg' : null,
           playing: !!msg.data.state.playing, updatedAt: now(),
         } : null;
-        const changed = JSON.stringify(room.watch && room.watch.title) !== JSON.stringify(next && next.title);
+        const changed = JSON.stringify(room.watch && [room.watch.title, room.watch.thumb, room.watch.playing]) !==
+          JSON.stringify(next && [next.title, next.thumb, next.playing]);
         room.watch = next;
         if (changed) { broadcastPublicRooms(); notifyAdmins(); }
       }
@@ -1345,6 +1420,13 @@ function handle(user, msg) {
       const target = users.get(to);
       if (!target) return err(ws, 'friend-not-found', 'Amigo não encontrado.');
       if (room.members.has(to)) return err(ws, 'already-in-room', 'Ele já está na sala.');
+      // Restringir convites: só amigos podem convidar (imposto aqui).
+      if (target.prefs && target.prefs.restrictInvites && !user.isCreatorAdmin) {
+        const set = friendships.get(to);
+        if (!set || !set.has(user.userId)) {
+          return err(ws, 'invites-restricted', target.name + ' só aceita convites de amigos.');
+        }
+      }
       const invite = {
         id: makeCode(10), from: user.userId, fromName: user.name,
         to, toName: target.name, roomCode: room.code, roomName: room.name,
@@ -1695,7 +1777,7 @@ wss.on('connection', (ws) => {
         t: 'registered',
         you: publicUser(u),
         friends: friendsList(userId),
-        publicRooms: publicRoomsList(),
+        publicRooms: publicRoomsList(userId),
         invites: inviteHistory.get(userId) || [],
         friendRequests: friendRequests.get(userId) || [],
         server: {
